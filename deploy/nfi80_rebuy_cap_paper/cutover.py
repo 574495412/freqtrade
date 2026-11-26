@@ -29,6 +29,8 @@ DROPIN = Path(f"/etc/systemd/system/{UNIT}.d/95-nfi-rebuy-cap.conf")
 ADMISSION = Path("/run/freqtrade-live-admitted")
 STRATEGY = "NFIManualFlatBoostRebuyCap"
 VERSION_SUFFIX = "-14slots-short-rebuy-cap"
+# The initial 80-pair processing cycle can exceed six minutes on the ECS host.
+STARTUP_HEARTBEAT_TIMEOUT_SECONDS = 12 * 60
 UPSTREAM = (
     "deploy/mainnet_100_20261109/manual.py",
     "deploy/mainnet_100_20261109/strategy/NFIManualFlatBoost.py",
@@ -168,7 +170,7 @@ def worker():
 def wait_running(previous_pid, candidate, since):
     log = ACCOUNT / "freqtrade.log"
     pattern = re.compile(r"Bot heartbeat. PID=(\d+),.*state='RUNNING'")
-    expires = monotonic() + 360
+    expires = monotonic() + STARTUP_HEARTBEAT_TIMEOUT_SECONDS
     while monotonic() < expires:
         pid = int(property_value(UNIT, "MainPID"))
         if property_value(UNIT, "ActiveState") in {"failed", "inactive"}:
@@ -206,7 +208,7 @@ def rollback(previous_pid):
         start(previous_pid, candidate=False)
 
 
-def activate():
+def activate(*, rollback_on_failure=True):
     require(os.geteuid() == 0, "Run the operator command as root")
     # Release the resolver process and its memory before starting the worker.
     output("runuser", "-u", "freqtrade", "--", str(PYTHON), "-B", str(SCRIPT), "--check")
@@ -245,11 +247,13 @@ def activate():
     except BaseException as error:
         report["status"] = "ACTIVATION_FAILED"
         report["failure"] = type(error).__name__
-        try:
-            rollback(old_pid)
-            report["rollback"] = "OLD_WORKER_RUNNING"
-        except Exception as rollback_error:
-            report["rollback"] = type(rollback_error).__name__
+        report["rollback"] = "DISABLED"
+        if rollback_on_failure:
+            try:
+                rollback(old_pid)
+                report["rollback"] = "OLD_WORKER_RUNNING"
+            except Exception as rollback_error:
+                report["rollback"] = type(rollback_error).__name__
         raise
     finally:
         result.write_text(json.dumps(report, indent=2) + "\n")
@@ -265,7 +269,12 @@ def main():
         modes.add_argument(f"--{mode}", action="store_true")
     # The existing native health monitor identifies the market from this argument.
     modes.add_argument("--worker", choices=("futures",))
+    parser.add_argument(
+        "--no-rollback", action="store_true", help="Keep the old worker offline after a failed cutover"
+    )
     args = parser.parse_args()
+    if args.no_rollback and not args.activate:
+        parser.error("--no-rollback requires --activate")
     if args.check:
         precheck()
         print("CHECK_OK No service changed")
@@ -274,7 +283,7 @@ def main():
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            activate()
+            activate(rollback_on_failure=not args.no_rollback)
     elif args.worker:
         worker()
     else:

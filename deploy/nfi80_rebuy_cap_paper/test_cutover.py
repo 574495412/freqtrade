@@ -3,6 +3,8 @@
 
 import json
 import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -72,12 +74,51 @@ def test_failed_candidate_rolls_back_on_current_ledger(service, tmp_path):
     assert data["rollback"] == "OLD_WORKER_RUNNING"
 
 
+def test_failed_candidate_does_not_restart_old_worker_when_rollback_disabled(service, tmp_path):
+    state, dropin = service
+    state["skip_heartbeat"] = True
+    with pytest.raises(TimeoutError):
+        cutover.activate(rollback_on_failure=False)
+    data = json.loads(next(tmp_path.glob("nfi-cap-activation-*/result.json")).read_text())
+    assert data["status"] == "ACTIVATION_FAILED"
+    assert data["rollback"] == "DISABLED"
+    assert state["pid"] == 24 and dropin.exists()
+    assert ("start", False) not in state["events"]
+
+
 def test_pending_order_leaves_original_running(service, monkeypatch):
     state, dropin = service
     monkeypatch.setattr(cutover, "exchange_status", lambda: {"positions": 2, "orders": 1})
     with pytest.raises(ValueError, match="open orders"):
         cutover.activate()
     assert not dropin.exists() and state["events"] == []
+
+
+@pytest.mark.parametrize("candidate", [True, False])
+def test_wait_accepts_delayed_first_heartbeat(tmp_path, monkeypatch, candidate):
+    monkeypatch.setattr(cutover, "ACCOUNT", tmp_path)
+    log = tmp_path / "freqtrade.log"
+    log.touch()
+    elapsed = 0
+    started = datetime(2026, 11, 26, 22, 39, 22, tzinfo=ZoneInfo("Asia/Shanghai"))
+    version = "nfi" + cutover.VERSION_SUFFIX if candidate else "nfi"
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if elapsed == 459:
+            log.write_text(
+                f"2026-11-26 22:47:01,000 - Bot heartbeat. PID=22, "
+                f"version='{version}', state='RUNNING'\n"
+            )
+
+    monkeypatch.setattr(cutover, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(cutover, "sleep", sleep)
+    monkeypatch.setattr(
+        cutover, "property_value", lambda _, field: {"MainPID": "22", "ActiveState": "active"}[field]
+    )
+
+    assert cutover.wait_running(21, candidate, started.timestamp()) == 22
 
 
 def test_native_sqlite_backup_preserves_existing_book(tmp_path, monkeypatch):
