@@ -143,13 +143,13 @@ def backup_ledger(destination):
     return digest(destination)
 
 
-def worker(overlay_config=None):
+def worker(overlay_config=None, *, verify_profile=None):
     from deploy.mainnet_100_20261109.capital import wallet_class
     from deploy.mainnet_100_20261109.manual import save, verify
     from freqtrade import freqtradebot
     from freqtrade.main import main as native_main
 
-    verify()
+    (verify_profile or verify)()
     config = settings()
     os.umask(0o077)
     with os.fdopen(os.open(ACCOUNT / "worker.lock", os.O_RDWR | os.O_NOFOLLOW), "r+") as lock:

@@ -5,6 +5,7 @@ import json
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from traceback import extract_tb
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, joinedload
@@ -44,8 +45,10 @@ def read_native_positions(ledger: Path):
 
 def capture_once(collector, ledger: Path, journal: LiveWalletJournal, now):
     clock = utc_clock(now).floor(STEP)
-    basis = collector.capture(clock, read_native_positions(ledger))
-    journal.publish(basis)
+    basis = journal.read(clock)
+    if basis is None:
+        basis = collector.capture(clock, read_native_positions(ledger))
+        journal.publish(basis)
     return {"bucket": clock.isoformat(), "open_campaigns": len(basis.campaigns)}
 
 
@@ -88,7 +91,11 @@ def main():
         print(json.dumps(result))
     except Exception as error:
         # Request errors can contain the signed exchange URL.
-        raise SystemExit(f"No wallet basis published: {type(error).__name__}") from None
+        source = extract_tb(error.__traceback__)[-1]
+        location = f"{Path(source.filename).name}:{source.lineno}"
+        raise SystemExit(
+            f"No wallet basis published: {type(error).__name__} at {location}"
+        ) from None
 
 
 if __name__ == "__main__":

@@ -96,8 +96,31 @@ def require_open_trade_anchors(ledger, reconstructed=None):
             validated_opening_nav(trade, anchor)
 
 
+def verify_runtime(path):
+    if (
+        RELEASE == incumbent.ROOT
+        or (RELEASE / "user_data/deployment").resolve() != incumbent.DEPLOYMENT.resolve()
+    ):
+        raise ValueError("The release must use the same deployment state as the existing worker")
+    if incumbent.output("git", "-C", str(RELEASE), "status", "--porcelain"):
+        raise ValueError("The risk release checkout must be clean")
+    expected = json.loads(path.read_text())["release_commit"]
+    if incumbent.output("git", "-C", str(RELEASE), "rev-parse", "HEAD") != expected:
+        raise ValueError("The candidate revision differs from the approved release")
+    for name in incumbent.UPSTREAM:
+        if incumbent.digest(incumbent.ROOT / name) != incumbent.digest(RELEASE / name):
+            raise ValueError(f"The predecessor strategy source differs: {name}")
+    # Verify the incumbent's Linux manifests against its own install. The new checkout
+    # is pinned separately and uses the same verified account and request-guard paths.
+    incumbent.output(
+        str(incumbent.PYTHON),
+        "-B",
+        "-c",
+        "from deploy.mainnet_100_20261109.manual import verify; verify()",
+    )
+
+
 def check(path):
-    from deploy.mainnet_100_20261109.manual import verify
     from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import account_scope, config_for_observer
     from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostTailRisk import (
         read_opening_reconstruction,
@@ -109,14 +132,7 @@ def check(path):
     from research.crypto.nfi_tail_risk_20261201.first_rebuy_forward_marks import STEP, utc_clock
     from research.crypto.nfi_tail_risk_20261201.first_rebuy_live_feed import LiveWalletJournal
 
-    if (
-        RELEASE == incumbent.ROOT
-        or (RELEASE / "user_data/deployment").resolve() != incumbent.DEPLOYMENT.resolve()
-    ):
-        raise ValueError("The release must use the same deployment state as the existing worker")
-    if incumbent.output("git", "-C", str(RELEASE), "status", "--porcelain"):
-        raise ValueError("The risk release checkout must be clean")
-    verify()
+    verify_runtime(path)
     config = incumbent.settings()
     now = datetime.now(UTC)
     if not snapshot_pairs(config["daily_snapshot_file"], now, config["daily_policy_sha256"]):
@@ -336,7 +352,10 @@ def main():
             check(setup)
         elif args.worker:
             os.chdir(incumbent.ROOT)
-            incumbent.worker(worker_overlay(setup, initial_state="running"))
+            incumbent.worker(
+                worker_overlay(setup, initial_state="running"),
+                verify_profile=lambda: verify_runtime(setup),
+            )
         else:
             fd = os.open(
                 "/run/lock/freqtrade-nfi-cutover.lock",
