@@ -1268,7 +1268,7 @@ class LocalTrade:
         ZERO = FtPrecise(0.0)
         current_amount = FtPrecise(0.0)
         current_stake = FtPrecise(0.0)
-        max_stake_amount = FtPrecise(0.0)
+        entry_notional = FtPrecise(0.0)
         total_stake = 0.0  # Total stake after all buy orders (does not subtract!)
         avg_price = FtPrecise(0.0)
         close_profit = None
@@ -1312,10 +1312,10 @@ class LocalTrade:
                 current_funding_fee = 0.0
             else:
                 total_stake += self._calc_open_trade_value(tmp_amount, price)
-                max_stake_amount += tmp_amount * price
+                entry_notional += tmp_amount * price
         # Assign cumulated funding fees after all orders have been processed
         self.funding_fees = total_funding_fees
-        self.max_stake_amount = float(max_stake_amount) / (self.leverage or 1.0)
+        self.max_stake_amount = float(entry_notional) / (self.leverage or 1.0)
 
         if close_profit is not None:
             self.close_profit = close_profit
@@ -1335,7 +1335,7 @@ class LocalTrade:
             )
             self.amount = current_amount_tr
             self.stake_amount = float(current_stake) / (self.leverage or 1.0)
-            self.fee_open_cost = self.fee_open * float(self.max_stake_amount)
+            self.fee_open_cost = self.fee_open * float(entry_notional)
             self.recalc_open_trade_value()
             if self.stop_loss_pct is not None and self.open_rate is not None:
                 self.adjust_stop_loss(self.open_rate, self.stop_loss_pct)

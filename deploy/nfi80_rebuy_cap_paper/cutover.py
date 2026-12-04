@@ -143,7 +143,7 @@ def backup_ledger(destination):
     return digest(destination)
 
 
-def worker():
+def worker(overlay_config=None):
     from deploy.mainnet_100_20261109.capital import wallet_class
     from deploy.mainnet_100_20261109.manual import save, verify
     from freqtrade import freqtradebot
@@ -158,7 +158,9 @@ def worker():
         freqtradebot.Wallets = wallet_class(config)
         with TemporaryDirectory(prefix="nfi-cap-worker-") as directory:
             overlay = Path(directory) / "run.json"
-            save(overlay, {"strategy": STRATEGY, "max_open_trades": 14, "initial_state": "running"})
+            save(overlay, overlay_config or {
+                "strategy": STRATEGY, "max_open_trades": 14, "initial_state": "running"
+            })
             native_main([
                 "trade", "--config", str(ACCOUNT / "config.json"),
                 "--config", str(ACCOUNT / "credentials.json"), "--config", str(overlay),

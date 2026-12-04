@@ -55,6 +55,7 @@ from freqtrade.enums import (
 from freqtrade.exceptions import (
     ConfigurationError,
     DDosProtection,
+    EntryOrderDeferred,
     ExchangeError,
     InsufficientFundsError,
     InvalidOrderException,
@@ -1519,6 +1520,20 @@ class Exchange(LoggingMixin):
             or self._ft_has.get("marketOrderRequiresPrice", False)
         )
 
+    def entry_order_meets_min_notional(
+        self, pair: str, amount: float, price: float, ordertype: str
+    ) -> bool:
+        """Check venue limits with the final base quantity and limit price."""
+        return True
+
+    def _check_entry_order_notional(
+        self, pair: str, amount: float, price: float, ordertype: str
+    ) -> None:
+        if not self.entry_order_meets_min_notional(pair, amount, price, ordertype):
+            raise EntryOrderDeferred(
+                f"{pair}: rounded {amount} at {price} is below minimum notional"
+            )
+
     def create_order(
         self,
         *,
@@ -1533,10 +1548,12 @@ class Exchange(LoggingMixin):
         initial_order: bool = True,
     ) -> CcxtOrder:
         if self._config["dry_run"]:
-            dry_order = self.create_dry_run_order(
-                pair, ordertype, side, amount, self.price_to_precision(pair, rate), leverage
-            )
-            return dry_order
+            order_price = self.price_to_precision(pair, rate)
+            if not reduceOnly and ordertype == "limit":
+                self._check_entry_order_notional(
+                    pair, self.amount_to_contract_precision(pair, amount), order_price, ordertype
+                )
+            return self.create_dry_run_order(pair, ordertype, side, amount, order_price, leverage)
 
         params = self._get_params(side, ordertype, leverage, reduceOnly, time_in_force)
 
@@ -1547,6 +1564,10 @@ class Exchange(LoggingMixin):
             rate_for_order = self.price_to_precision(pair, rate) if needs_price else None
 
             if not reduceOnly:
+                if ordertype == "limit" and rate_for_order is not None:
+                    self._check_entry_order_notional(
+                        pair, self._contracts_to_amount(pair, amount), rate_for_order, ordertype
+                    )
                 self._lev_prep(pair, leverage, side, accept_fail=not initial_order)
 
             order = self._api.create_order(

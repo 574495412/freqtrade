@@ -29,6 +29,7 @@ from freqtrade.enums import (
 )
 from freqtrade.exceptions import (
     DependencyException,
+    EntryOrderDeferred,
     ExchangeError,
     InsufficientFundsError,
     InvalidOrderException,
@@ -845,7 +846,7 @@ class FreqtradeBot(LoggingMixin):
                         free_trade_slots -= 1
                         trades_created += 1
             except DependencyException as exception:
-                logger.warning("Unable to create trade for %s: %s", pair, exception)
+                self._log_entry_failure("Unable to create trade", pair, exception)
 
         if not trades_created:
             logger.debug("Found no enter signals for whitelisted currencies. Trying again...")
@@ -916,6 +917,12 @@ class FreqtradeBot(LoggingMixin):
     #
     # Modify positions / DCA logic and methods
     #
+    def _log_entry_failure(self, action: str, pair: str, error: DependencyException) -> None:
+        if isinstance(error, EntryOrderDeferred):
+            self.log_once(str(error), logger.info)
+        else:
+            logger.warning("%s for %s: %s", action, pair, error)
+
     def process_open_trade_positions(self):
         """
         Tries to execute additional buy or sell orders for open trades (positions)
@@ -930,8 +937,8 @@ class FreqtradeBot(LoggingMixin):
                 try:
                     self.check_and_call_adjust_trade_position(trade)
                 except DependencyException as exception:
-                    logger.warning(
-                        f"Unable to adjust position of trade for {trade.pair}: {exception}"
+                    self._log_entry_failure(
+                        "Unable to adjust position of trade", trade.pair, exception
                     )
 
     def check_and_call_adjust_trade_position(self, trade: Trade):
@@ -1128,7 +1135,10 @@ class FreqtradeBot(LoggingMixin):
             logger.info(f"User denied entry for {pair}.")
             return False
 
-        if trade and self.handle_similar_open_order(trade, enter_limit_requested, amount, side):
+        if trade and (
+            not self._confirm_position_increase(trade, amount)
+            or self.handle_similar_open_order(trade, enter_limit_requested, amount, side)
+        ):
             return False
 
         order = self.exchange.create_order(
@@ -1285,6 +1295,18 @@ class FreqtradeBot(LoggingMixin):
                     f"Could not cancel stoploss order {oslo.order_id} for pair {trade.pair}"
                 )
         return trade
+
+    def _confirm_position_increase(self, trade: Trade, amount: float) -> bool:
+        approved = strategy_safe_wrapper(
+            self.strategy.confirm_position_increase, default_retval=False
+        )(
+            trade=trade,
+            amount=self.exchange.amount_to_contract_precision(trade.pair, amount),
+            current_time=datetime.now(UTC),
+        )
+        if not approved:
+            logger.info(f"Strategy denied a position increase for {trade.pair}.")
+        return approved
 
     def get_valid_enter_price_and_stake(
         self,

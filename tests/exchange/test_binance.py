@@ -1,5 +1,6 @@
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from random import randint
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
@@ -9,12 +10,214 @@ import pytest
 
 from freqtrade.data.converter.trade_converter import trades_dict_to_list
 from freqtrade.enums import CandleType, MarginMode, RunMode, TradingMode
-from freqtrade.exceptions import DependencyException, InvalidOrderException, OperationalException
+from freqtrade.exceptions import (
+    DependencyException,
+    EntryOrderDeferred,
+    InvalidOrderException,
+    OperationalException,
+)
 from freqtrade.exchange.exchange_utils_timeframe import timeframe_to_seconds
 from freqtrade.persistence import Trade
 from freqtrade.util.datetime_helpers import dt_from_ts, dt_ts, dt_utc
 from tests.conftest import EXMS, get_patched_exchange, log_has_re
 from tests.exchange.test_exchange import ccxt_exceptionhandlers
+
+
+@pytest.fixture
+def binance_funding_exchange(default_conf, mocker):
+    config = {**default_conf, "dry_run": False, "trading_mode": TradingMode.FUTURES}
+    exchange = get_patched_exchange(mocker, config, exchange="binance")
+    pair = "ADA/USDT:USDT"
+    mocker.patch.object(
+        type(exchange),
+        "markets",
+        new_callable=PropertyMock,
+        return_value={pair: {"id": "ADAUSDT", "settle": "USDT", "linear": True}},
+    )
+    return exchange, pair
+
+
+def funding_income(transaction, time, income):
+    return {
+        "tranId": transaction,
+        "time": time,
+        "income": income,
+        "symbol": "ADAUSDT",
+        "incomeType": "FUNDING_FEE",
+        "asset": "USDT",
+    }
+
+
+def test_binance_funding_partitions_a_full_income_page(binance_funding_exchange):
+    exchange, pair = binance_funding_exchange
+    start = dt_ts(datetime.now(UTC) - timedelta(days=8))
+    # Make adjacent partitions sufficient to include both sides of the midpoint.
+    first = [funding_income(i + 1, start + i, "0.01000001") for i in range(500)]
+    second = [funding_income(i + 501, start + i + 500, "-0.02000002") for i in range(500)]
+    exchange._api.fapiPrivateGetIncome = MagicMock(side_effect=[first + second, first, second])
+
+    history = exchange.get_settled_funding(pair, start, start + 1000)
+    payments = history.payments
+
+    assert (history.pair, history.start_ms, history.end_ms) == (pair, start, start + 1000)
+    assert len(payments) == 1000
+    assert payments[0].booked_ms == start
+    assert payments[-1].booked_ms == start + 999
+    assert sum(p.amount_usdt for p in payments) == Decimal("-5.00000500")
+    calls = [call.args[0] for call in exchange._api.fapiPrivateGetIncome.call_args_list]
+    assert [(p["startTime"], p["endTime"]) for p in calls] == [
+        (start, start + 999),
+        (start, start + 499),
+        (start + 500, start + 999),
+    ]
+    assert all(p["incomeType"] == "FUNDING_FEE" and p["symbol"] == "ADAUSDT" for p in calls)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["duplicate", "other_asset", "at_end", "unknown_amount", "float_amount"]
+)
+def test_binance_funding_refuses_inconsistent_income(binance_funding_exchange, invalid):
+    exchange, pair = binance_funding_exchange
+    start = dt_ts(datetime.now(UTC) - timedelta(days=8))
+    first = funding_income(1, start, "-0.01234567")
+    second = funding_income(2, start + 1, "0.00123456")
+    field, value = {
+        "duplicate": ("tranId", 1),
+        "other_asset": ("asset", "BNB"),
+        "at_end": ("time", start + 2),
+        "unknown_amount": ("income", "NaN"),
+        "float_amount": ("income", 0.00123456),
+    }[invalid]
+    second[field] = value
+    exchange._api.fapiPrivateGetIncome = MagicMock(return_value=[first, second])
+
+    with pytest.raises(OperationalException):
+        exchange.get_settled_funding(pair, start, start + 2)
+
+
+def test_binance_funding_rejects_truncated_retention_window(binance_funding_exchange):
+    exchange, pair = binance_funding_exchange
+    start = dt_ts(datetime.now(UTC) - timedelta(days=100))
+    exchange._api.fapiPrivateGetIncome = MagicMock()
+
+    with pytest.raises(OperationalException, match="inside Binance's income history"):
+        exchange.get_settled_funding(pair, start, start + 1000)
+
+    exchange._api.fapiPrivateGetIncome.assert_not_called()
+
+
+def test_binance_funding_distinguishes_empty_history_from_error(binance_funding_exchange):
+    exchange, pair = binance_funding_exchange
+    start = dt_ts(datetime.now(UTC) - timedelta(days=8))
+    exchange._api.fapiPrivateGetIncome = MagicMock(side_effect=[[], ccxt.BaseError()])
+
+    assert exchange.get_settled_funding(pair, start, start + 1000).payments == ()
+    with pytest.raises(OperationalException, match="Could not read Binance funding income"):
+        exchange.get_settled_funding(pair, start, start + 1000)
+
+
+def test_binance_margin_observation_brackets_signed_reads(binance_funding_exchange):
+    exchange, _ = binance_funding_exchange
+    start = dt_ts(datetime.now(UTC))
+    account = {"assets": [], "positions": []}
+    risk = []
+    exchange._api.fapiPublicGetTime = MagicMock(
+        side_effect=[{"serverTime": start}, {"serverTime": start + 25}]
+    )
+    exchange._api.fapiPrivateV3GetAccount = MagicMock(return_value=account)
+    exchange._api.fapiPrivateV3GetPositionRisk = MagicMock(return_value=risk)
+
+    observation = exchange.observe_margin_account()
+    assert observation == (start, start + 25, account, risk)
+    exchange._api.fapiPrivateV3GetAccount.assert_called_once_with()
+    exchange._api.fapiPrivateV3GetPositionRisk.assert_called_once_with()
+
+
+def test_binance_conditional_count_rejects_unknown_response(binance_funding_exchange):
+    exchange, _ = binance_funding_exchange
+    exchange._api.fapiPrivateGetOpenAlgoOrders = MagicMock(
+        side_effect=[[], [{"algoId": 42}], {"orders": []}]
+    )
+
+    assert exchange.count_open_futures_algo_orders() == 0
+    assert exchange.count_open_futures_algo_orders() == 1
+    with pytest.raises(OperationalException, match="Malformed Binance conditional-order response"):
+        exchange.count_open_futures_algo_orders()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_binance_futures_checks_rounded_entry_notional(default_conf, mocker, dry_run):
+    config = {**default_conf, "dry_run": dry_run, "trading_mode": TradingMode.FUTURES}
+    exchange = get_patched_exchange(mocker, config, exchange="binance")
+    pair = "UNI/USDT:USDT"
+    mocker.patch.object(
+        type(exchange),
+        "markets",
+        new_callable=PropertyMock,
+        return_value={pair: {"contractSize": 1, "limits": {"cost": {"min": 5}}}},
+    )
+    mocker.patch.object(exchange, "amount_to_precision", return_value=1.0)
+    mocker.patch.object(exchange, "amount_to_contract_precision", return_value=1.0)
+    mocker.patch.object(exchange, "price_to_precision", return_value=4.238)
+    dry = mocker.patch.object(exchange, "create_dry_run_order")
+    venue = mocker.patch.object(exchange._api, "create_order", return_value={"status": "open"})
+    options = {
+        "pair": pair,
+        "ordertype": "limit",
+        "side": "buy",
+        "amount": 2.625 * 3 / 4.238,
+        "rate": 4.238,
+        "leverage": 3,
+    }
+    with pytest.raises(EntryOrderDeferred, match="below minimum notional"):
+        exchange.create_order(**options)
+    venue.assert_not_called()
+    dry.assert_not_called()
+
+    assert exchange.entry_order_meets_min_notional(pair, 1, 5, "limit")
+    exchange.create_order(**{**options, "side": "sell", "reduceOnly": True})
+    (dry if dry_run else venue).assert_called_once()
+
+
+def test_binance_cooling_off_defers_entries_and_leaves_exits_available(default_conf, mocker):
+    config = {**default_conf, "dry_run": False, "trading_mode": TradingMode.FUTURES}
+    exchange = get_patched_exchange(mocker, config, exchange="binance")
+    pair = "UNI/USDT:USDT"
+    order = {
+        "pair": pair,
+        "ordertype": "limit",
+        "side": "buy",
+        "amount": 10,
+        "rate": 4.238,
+        "leverage": 3,
+    }
+    mocker.patch.object(exchange, "entry_order_meets_min_notional", return_value=True)
+    mocker.patch.object(exchange, "amount_to_precision", return_value=10.0)
+    mocker.patch.object(exchange, "price_to_precision", return_value=4.238)
+    mocker.patch.object(exchange, "get_contract_size", return_value=1.0)
+    mocker.patch.object(exchange, "_lev_prep")
+    submit = mocker.patch.object(
+        exchange._api,
+        "create_order",
+        side_effect=[
+            ccxt.InvalidOrder('binance {"code":-4192}'),
+            {"status": "open"},
+            {"status": "open"},
+            {"status": "open"},
+        ],
+    )
+    with pytest.raises(EntryOrderDeferred, match="cooling-off"):
+        exchange.create_order(**order)
+    with pytest.raises(EntryOrderDeferred, match="cooling-off"):
+        exchange.create_order(**order)
+    assert submit.call_count == 1
+    exchange.create_order(**{**order, "side": "sell", "reduceOnly": True})
+    assert submit.call_count == 2
+    exchange.create_order(**{**order, "pair": "ALGO/USDT:USDT"})
+    assert submit.call_count == 3
+    exchange._entry_cooling_off.expire(exchange._entry_cooling_off.timer() + 30)
+    exchange.create_order(**order)
+    assert submit.call_count == 4
 
 
 @pytest.mark.parametrize(

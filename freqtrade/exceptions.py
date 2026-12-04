@@ -55,6 +55,10 @@ class RetryableOrderError(InvalidOrderException):
     """
 
 
+class EntryOrderDeferred(InvalidOrderException):
+    """An exposure-increasing order was blocked before local order creation."""
+
+
 class InsufficientFundsError(InvalidOrderException):
     """
     This error is used when there are not enough funds available on the exchange

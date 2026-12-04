@@ -1,15 +1,26 @@
 """Binance exchange subclass"""
 
 import logging
+import re
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import NamedTuple
 
 import ccxt
+from dateutil.relativedelta import relativedelta
 from pandas import DataFrame
 
 from freqtrade.candle_columns import get_candle_columns
+from freqtrade.constants import BuySell
 from freqtrade.enums import TRADE_MODES, CandleType, MarginMode, PriceType, RunMode, TradingMode
-from freqtrade.exceptions import DDosProtection, OperationalException, TemporaryError
+from freqtrade.exceptions import (
+    DDosProtection,
+    EntryOrderDeferred,
+    ExchangeError,
+    OperationalException,
+    TemporaryError,
+)
 from freqtrade.exchange import Exchange
 from freqtrade.exchange.binance_public_data import (
     concat_safe,
@@ -17,7 +28,7 @@ from freqtrade.exchange.binance_public_data import (
     download_archive_trades,
 )
 from freqtrade.exchange.common import retrier
-from freqtrade.exchange.exchange_types import FtHas, Tickers
+from freqtrade.exchange.exchange_types import CcxtOrder, FtHas, Tickers
 from freqtrade.exchange.exchange_utils_timeframe import timeframe_to_msecs
 from freqtrade.misc import deep_merge_dicts, json_load
 from freqtrade.util import FtTTLCache
@@ -25,6 +36,26 @@ from freqtrade.util.datetime_helpers import dt_from_ts, dt_ts
 
 
 logger = logging.getLogger(__name__)
+
+
+class BinanceFundingPayment(NamedTuple):
+    transaction_id: int
+    booked_ms: int
+    amount_usdt: Decimal
+
+
+class BinanceFundingHistory(NamedTuple):
+    pair: str
+    start_ms: int
+    end_ms: int
+    payments: tuple[BinanceFundingPayment, ...]
+
+
+class BinanceMarginObservation(NamedTuple):
+    start_ms: int
+    end_ms: int
+    account: dict
+    position_risk: list[dict]
 
 
 class Binance(Exchange):
@@ -89,6 +120,190 @@ class Binance(Exchange):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._spot_delist_schedule_cache: FtTTLCache = FtTTLCache(maxsize=100, ttl=300)
+        self._entry_cooling_off: FtTTLCache = FtTTLCache(maxsize=1024, ttl=30)
+
+    def entry_order_meets_min_notional(
+        self, pair: str, amount: float, price: float, ordertype: str
+    ) -> bool:
+        if self.trading_mode != TradingMode.FUTURES or ordertype != "limit":
+            return True
+        market = self.markets.get(pair)
+        if not market or market.get("inverse"):
+            return True
+        minimum = (market["limits"].get("cost") or {}).get("min")
+        return minimum is None or Decimal(str(amount)) * Decimal(str(price)) >= Decimal(
+            str(minimum)
+        )
+
+    @retrier
+    def observe_margin_account(self) -> BinanceMarginObservation:
+        """Bracket USD-M account and position reads with the exchange clock."""
+        if self._config["dry_run"] or self.trading_mode != TradingMode.FUTURES:
+            raise OperationalException("A margin observation requires live Binance futures")
+        try:
+            start = self._api.fapiPublicGetTime()["serverTime"]
+            account = self._api.fapiPrivateV3GetAccount()
+            positions = self._api.fapiPrivateV3GetPositionRisk()
+            end = self._api.fapiPublicGetTime()["serverTime"]
+        except ccxt.DDoSProtection as error:
+            raise DDosProtection(error) from error
+        except (ccxt.OperationFailed, ccxt.ExchangeError) as error:
+            raise TemporaryError("Could not observe Binance futures margin") from error
+        except (ccxt.BaseError, TypeError, KeyError) as error:
+            raise OperationalException("Could not observe Binance futures margin") from error
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not 0 < start <= end
+            or not isinstance(account, dict)
+            or not isinstance(positions, list)
+        ):
+            raise OperationalException("Malformed Binance margin observation")
+        return BinanceMarginObservation(start, end, account, positions)
+
+    @retrier
+    def count_open_futures_algo_orders(self) -> int:
+        """Read open conditional orders, which are separate from regular futures orders."""
+        if self._config["dry_run"] or self.trading_mode != TradingMode.FUTURES:
+            raise OperationalException("A conditional-order check requires live Binance futures")
+        try:
+            orders = self._api.fapiPrivateGetOpenAlgoOrders()
+        except ccxt.DDoSProtection as error:
+            raise DDosProtection(error) from error
+        except (ccxt.OperationFailed, ccxt.ExchangeError) as error:
+            raise TemporaryError("Could not read Binance open conditional orders") from error
+        except ccxt.BaseError as error:
+            raise OperationalException("Could not read Binance open conditional orders") from error
+        if not isinstance(orders, list):
+            raise OperationalException("Malformed Binance conditional-order response")
+        return len(orders)
+
+    def get_settled_funding(self, pair: str, start_ms: int, end_ms: int) -> BinanceFundingHistory:
+        """Read signed USDT funding payments booked in the half-open interval [start, end)."""
+        market = self.markets.get(pair, {})
+        if (
+            self._config["dry_run"]
+            or self.trading_mode != TradingMode.FUTURES
+            or market.get("settle") != "USDT"
+            or market.get("linear") is not True
+        ):
+            raise OperationalException("Exact funding history requires Binance USDT futures")
+        now = datetime.now(UTC)
+        if not dt_ts(now - relativedelta(months=3)) <= start_ms < end_ms <= dt_ts(now):
+            raise OperationalException("Funding interval must be inside Binance's income history")
+
+        limit = 1000
+        symbol = market["id"]
+        remaining = [(start_ms, end_ms)]
+        payments = {}
+        while remaining:
+            start, end = remaining.pop()
+            page = self._funding_income_page(symbol, start, end, limit)
+            if len(page) >= limit:
+                midpoint = (start + end) // 2
+                if midpoint == start:
+                    raise OperationalException("A funding income millisecond exceeded the page cap")
+                remaining.extend(((midpoint, end), (start, midpoint)))
+                continue
+            for payment in page:
+                if payment.transaction_id in payments:
+                    raise OperationalException(
+                        "Duplicate Binance funding transaction in the interval"
+                    )
+                payments[payment.transaction_id] = payment
+
+        ordered = tuple(sorted(payments.values(), key=lambda p: (p.booked_ms, p.transaction_id)))
+        return BinanceFundingHistory(pair, start_ms, end_ms, ordered)
+
+    @retrier
+    def _funding_income_page(
+        self, symbol: str, start_ms: int, end_ms: int, limit: int
+    ) -> list[BinanceFundingPayment]:
+        try:
+            rows = self._api.fapiPrivateGetIncome(
+                {
+                    "incomeType": "FUNDING_FEE",
+                    "symbol": symbol,
+                    "startTime": start_ms,
+                    "endTime": end_ms - 1,
+                    "limit": limit,
+                }
+            )
+        except ccxt.DDoSProtection as error:
+            raise DDosProtection(error) from error
+        except (ccxt.OperationFailed, ccxt.ExchangeError) as error:
+            raise TemporaryError("Could not read Binance funding income") from error
+        except ccxt.BaseError as error:
+            raise OperationalException("Could not read Binance funding income") from error
+        try:
+            if not isinstance(rows, list) or len(rows) > limit:
+                raise ValueError("Unexpected funding income page size")
+            return [self._funding_payment(row, symbol, start_ms, end_ms) for row in rows]
+        except (KeyError, TypeError, ValueError, InvalidOperation) as error:
+            raise OperationalException("Malformed Binance funding income response") from error
+
+    @staticmethod
+    def _funding_payment(row, symbol: str, start_ms: int, end_ms: int) -> BinanceFundingPayment:
+        income = row["income"]
+        if not isinstance(income, str):
+            raise ValueError("Expected a decimal string for Binance funding income")
+        payment = BinanceFundingPayment(
+            int(str(row["tranId"])), int(str(row["time"])), Decimal(income)
+        )
+        if (
+            row["symbol"] != symbol
+            or row["incomeType"] != "FUNDING_FEE"
+            or row["asset"] != "USDT"
+            or payment.transaction_id <= 0
+            or not payment.amount_usdt.is_finite()
+            or not start_ms <= payment.booked_ms < end_ms
+        ):
+            raise ValueError("Funding income does not match the requested USDT interval")
+        return payment
+
+    def create_order(
+        self,
+        *,
+        pair: str,
+        ordertype: str,
+        side: BuySell,
+        amount: float,
+        rate: float,
+        leverage: float,
+        time_in_force: str = "GTC",
+        reduceOnly: bool = False,
+        initial_order: bool = True,
+    ) -> CcxtOrder:
+        observe_cooling_off = (
+            self.trading_mode == TradingMode.FUTURES
+            and not self._config["dry_run"]
+            and not reduceOnly
+        )
+        if observe_cooling_off:
+            with self._cache_lock:
+                if pair in self._entry_cooling_off:
+                    raise EntryOrderDeferred(f"{pair}: Binance entry cooling-off retry delay")
+        try:
+            return super().create_order(
+                pair=pair,
+                ordertype=ordertype,
+                side=side,
+                amount=amount,
+                rate=rate,
+                leverage=leverage,
+                time_in_force=time_in_force,
+                reduceOnly=reduceOnly,
+                initial_order=initial_order,
+            )
+        except ExchangeError as error:
+            if observe_cooling_off and re.search(r'"code"\s*:\s*-4192\b', str(error.__cause__)):
+                with self._cache_lock:
+                    self._entry_cooling_off[pair] = True
+                logger.warning("%s: Binance rejected entry with -4192; delaying retries 30s", pair)
+                raise EntryOrderDeferred(
+                    f"{pair}: Binance entry cooling-off retry delay"
+                ) from error
+            raise
 
     def get_proxy_coin(self) -> str:
         """

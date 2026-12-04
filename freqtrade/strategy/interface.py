@@ -392,6 +392,22 @@ class IStrategy(ABC, HyperStrategyMixin):
         """
         return True
 
+    def confirm_position_increase(
+        self,
+        trade: Trade,
+        amount: float,
+        current_time: datetime,
+        **kwargs,
+    ) -> bool:
+        """
+        Confirm a live or dry-run entry order for an existing trade, including replacements.
+
+        ``amount`` is the base quantity after applying the exchange's contract precision.
+        Returning False rejects the new entry order.
+        Initial entries and position reductions use their usual callbacks.
+        """
+        return True
+
     def confirm_trade_exit(
         self,
         pair: str,

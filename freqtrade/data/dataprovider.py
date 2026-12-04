@@ -7,6 +7,8 @@ Common Interface for bot and strategy to access data.
 
 import logging
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -31,6 +33,9 @@ from freqtrade.util import PeriodicCache
 
 
 logger = logging.getLogger(__name__)
+_quiet_message_providers = ContextVar[frozenset[int]](
+    "quiet_message_providers", default=frozenset()
+)
 
 NO_EXCHANGE_EXCEPTION = "Exchange is not available to DataProvider."
 MAX_DATAFRAME_CANDLES = 1000
@@ -636,6 +641,15 @@ class DataProvider:
         except ExchangeError:
             return {}
 
+    @contextmanager
+    def suppress_strategy_messages(self):
+        """Mute custom messages in the current strategy evaluation context."""
+        token = _quiet_message_providers.set(_quiet_message_providers.get() | {id(self)})
+        try:
+            yield
+        finally:
+            _quiet_message_providers.reset(token)
+
     def send_msg(self, message: str, *, always_send: bool = False) -> None:
         """
         Send custom RPC Notifications from your bot.
@@ -646,7 +660,10 @@ class DataProvider:
                             Careful as this can end up spaming your chat.
                             Defaults to False
         """
-        if self.runmode not in (RunMode.DRY_RUN, RunMode.LIVE):
+        if (
+            self.runmode not in (RunMode.DRY_RUN, RunMode.LIVE)
+            or id(self) in _quiet_message_providers.get()
+        ):
             return
 
         if always_send or message not in self.__msg_cache:

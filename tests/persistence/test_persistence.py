@@ -47,6 +47,26 @@ def test_enter_exit_side(fee, is_short):
     assert trade.trade_direction == "short" if is_short else "long"
 
 
+@pytest.mark.parametrize("is_short", [False, True])
+def test_open_fee_is_calculated_on_futures_entry_notional(is_short):
+    trade = LocalTrade(
+        pair="ADA/USDT:USDT",
+        trading_mode=TradingMode.FUTURES,
+        is_short=is_short,
+        leverage=3.0,
+        fee_open=0.0004,
+        fee_close=0.0004,
+    )
+    trade.orders = [
+        Order(ft_order_side=trade.entry_side, ft_is_open=False, filled=10, average=2),
+        Order(ft_order_side=trade.entry_side, ft_is_open=False, filled=5, average=3),
+    ]
+    trade.recalc_trade_from_orders()
+
+    assert trade.max_stake_amount == pytest.approx(35 / 3)
+    assert trade.fee_open_cost == pytest.approx(35 * 0.0004)
+
+
 @pytest.mark.usefixtures("init_persistence")
 def test_set_stop_loss_liquidation(fee):
     trade = Trade(
