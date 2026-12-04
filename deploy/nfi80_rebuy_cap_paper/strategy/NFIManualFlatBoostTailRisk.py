@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
 
-from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import account_scope
 from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostRebuyCap import (
     NFIManualFlatBoostRebuyCap,
 )
@@ -117,7 +116,13 @@ class NFIManualFlatBoostTailRisk(PostDeriskEntryLimit, NFIManualFlatBoostRebuyCa
         directory = Path(setup["journal_dir"]).resolve(strict=True)
         if not directory.is_dir() or directory.stat().st_mode & 0o077:
             raise ValueError("Wallet journal directory must be private")
-        scope = account_scope(self.config)
+        scope = setup.get("account_scope")
+        if (
+            not isinstance(scope, str)
+            or len(scope) != 64
+            or any(c not in "0123456789abcdef" for c in scope)
+        ):
+            raise ValueError("The release lacks a verified journal account scope")
         journal = LiveWalletJournal(directory, scope)
         bucket = utc_clock(datetime.now(UTC)).floor(STEP) - STEP
         if journal.read(bucket) is None:

@@ -10,6 +10,7 @@ from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import account_scope
 from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostRebuyCap import (
     NFIManualFlatBoostRebuyCap,
 )
+from freqtrade.configuration import remove_exchange_credentials
 from freqtrade.enums import MarginMode, RunMode, TradingMode
 from freqtrade.persistence import Trade
 from freqtrade.resolvers import StrategyResolver
@@ -89,14 +90,17 @@ def test_live_startup_resolves_only_a_current_account_scoped_journal(
     location = tmp_path / "live-wallet"
     location.mkdir(mode=0o700)
     strategy.config["exchange"]["key"] = "fixture-key"
+    scope = account_scope(strategy.config)
+    remove_exchange_credentials(strategy.config["exchange"], True)
     strategy.dp = SimpleNamespace()
     strategy.config["nfi_live_risk"] = {
         "historical_qualification": save(tmp_path / "qualified.json", qualification),
         "journal_dir": str(location),
+        "account_scope": scope,
     }
     with pytest.raises(ValueError, match="No verified account basis"):
         strategy.bot_start()
-    journal = LiveWalletJournal(location, account_scope(strategy.config))
+    journal = LiveWalletJournal(location, scope)
     journal.publish(LiveWalletBasis(clock, Decimal(1000), ()))
 
     strategy.bot_start()

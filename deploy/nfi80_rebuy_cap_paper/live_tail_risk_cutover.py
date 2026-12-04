@@ -60,10 +60,13 @@ def load_setup(path):
 
 
 def worker_overlay(path, *, initial_state):
+    from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import account_scope, config_for_observer
+
     setup, journal = load_setup(path)
     inputs = {
         "historical_qualification": setup["historical_qualification"],
         "journal_dir": str(journal),
+        "account_scope": account_scope(config_for_observer(incumbent.ACCOUNT)),
     }
     if "opening_reconstruction" in setup:
         inputs["opening_reconstruction"] = setup["opening_reconstruction"]
@@ -122,11 +125,11 @@ def verify_runtime(path):
 
 
 def check(path):
-    from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import account_scope, config_for_observer
     from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostTailRisk import (
         read_opening_reconstruction,
     )
     from deploy.nfi80_selected.strategy.NFISelectedPaper import snapshot_pairs
+    from freqtrade.configuration import remove_exchange_credentials
     from freqtrade.configuration.config_validation import validate_config_consistency
     from freqtrade.enums import RunMode
     from freqtrade.resolvers import StrategyResolver
@@ -140,7 +143,7 @@ def check(path):
         raise ValueError("A current native pair selection is required")
     overlay = worker_overlay(path, initial_state="stopped")
     directory = Path(overlay["nfi_live_risk"]["journal_dir"])
-    scope = account_scope(config_for_observer(incumbent.ACCOUNT))
+    scope = overlay["nfi_live_risk"]["account_scope"]
     journal = LiveWalletJournal(directory, scope)
     if journal.read(utc_clock(now).floor(STEP) - STEP) is None:
         raise ValueError("No verified wallet basis at the preceding five-minute boundary")
@@ -157,10 +160,12 @@ def check(path):
             runmode=RunMode.LIVE,
             strategy_path=str(Path(__file__).parent / "strategy"),
         )
+        remove_exchange_credentials(config["exchange"], True)
         strategy = StrategyResolver.load_strategy(config)
         validate_config_consistency(config)
         if type(strategy).__name__ != STRATEGY:
             raise ValueError("Native resolution did not select the qualified risk strategy")
+        strategy._attach_configured_journal()
 
 
 def conditional_orders():
