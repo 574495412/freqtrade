@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
+from traceback import extract_tb
 
 import psutil
 
@@ -236,11 +237,34 @@ def _quoted(text):
 
 def dropin_contents(path):
     argv = [incumbent.PYTHON, "-B", "-m", MODULE, "--worker", "futures", "--setup", path]
+    # WorkingDirectory consumes a literal path. ExecStart parses a quoted argument list.
+    working_directory = str(RELEASE).replace("%", "%%")
+    if not RELEASE.is_absolute() or "\n" in working_directory or "\r" in working_directory:
+        raise ValueError("Invalid systemd working directory")
     return (
-        f"[Service]\nWorkingDirectory={_quoted(RELEASE)}\nExecStart=\nExecStart="
+        f"[Service]\nWorkingDirectory={working_directory}\nExecStart=\nExecStart="
         + " ".join(map(_quoted, argv))
         + "\n"
     )
+
+
+def verified_dropin(path):
+    contents = dropin_contents(path)
+    with TemporaryDirectory(prefix="nfi-risk-unit-check-") as scratch:
+        unit = Path(scratch) / "nfi-risk-unit-check.service"
+        unit.write_text(contents)
+        subprocess.run(
+            ["systemd-analyze", "verify", str(unit)],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    return contents
+
+
+def error_location(error):
+    source = extract_tb(error.__traceback__)[-1]
+    return f"{Path(source.filename).name}:{source.lineno}"
 
 
 def activate(path):
@@ -249,6 +273,7 @@ def activate(path):
         "Root and existing service admission are required",
     )
     incumbent.require(not DROPIN.exists(), "The risk drop-in is already installed")
+    contents = verified_dropin(path)
     as_worker_user("--check", "--setup", str(path))
     before = json.loads(as_worker_user("--observe"))
     version = before["worker"]["strategy_version"]
@@ -289,7 +314,7 @@ def activate(path):
         DROPIN.parent.mkdir(parents=True, exist_ok=True)
         with DROPIN.open("x") as target:
             installed = True
-            target.write(dropin_contents(path))
+            target.write(contents)
         incumbent.systemctl("daemon-reload")
         incumbent.require(
             MODULE in incumbent.property_value(incumbent.UNIT, "ExecStart"),
@@ -311,6 +336,7 @@ def activate(path):
         report["status"] = "RUNNING"
     except BaseException as error:
         report["failure"] = type(error).__name__
+        report["failure_location"] = error_location(error)
         try:
             if installed:
                 incumbent.systemctl("stop", incumbent.UNIT)
@@ -323,6 +349,7 @@ def activate(path):
                 report["restored_pid"] = wait_running(old_pid, version)
         except Exception as rollback_error:
             report["rollback_failure"] = type(rollback_error).__name__
+            report["rollback_failure_location"] = error_location(rollback_error)
         raise
     finally:
         result = folder / "result.json"
@@ -366,7 +393,10 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 activate(setup)
     except Exception as error:
-        raise SystemExit(f"Tail-risk cutover command failed: {type(error).__name__}") from None
+        location = error_location(error)
+        raise SystemExit(
+            f"Tail-risk cutover command failed: {type(error).__name__} at {location}"
+        ) from None
 
 
 if __name__ == "__main__":

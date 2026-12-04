@@ -60,6 +60,7 @@ def target(monkeypatch, tmp_path):
         return state["pid"]
 
     monkeypatch.setattr(risk, "DROPIN", dropin)
+    monkeypatch.setattr(risk, "verified_dropin", risk.dropin_contents)
     monkeypatch.setattr(risk, "as_worker_user", as_worker_user)
     monkeypatch.setattr(risk, "wait_running", wait_running)
     monkeypatch.setattr(risk.os, "geteuid", lambda: 0)
@@ -79,6 +80,7 @@ def test_risk_release_uses_separate_dropin_and_preserves_the_incumbent(target, t
     data = json.loads(next(tmp_path.glob("nfi-risk-switch-*/result.json")).read_text())
     assert previous_config.read_text() == "existing-worker\n"
     assert json.dumps(str(setup)) in dropin.read_text()
+    assert f"WorkingDirectory={risk.RELEASE}" in dropin.read_text().splitlines()
     assert data["before_new_worker"]["positions_reconciled"] == 2
     assert data["status"] == "RUNNING"
     assert data["new_pid"] == 21 and state["spot"] == 10
