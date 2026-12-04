@@ -36,8 +36,8 @@ def one_way_positions(rows):
     return positions
 
 
-def audit_wallet(account, position_risk, ledger_trades):
-    """Reconcile saved positions and prove how gross USDT equity is decomposed."""
+def reconcile_wallet_inventory(account, position_risk, ledger_trades):
+    """Reconcile the booked balance and inventory shared by the two venue responses."""
     account_positions = one_way_positions(account["positions"])
     risk_positions = one_way_positions(position_risk)
     if account_positions.keys() != risk_positions.keys():
@@ -62,6 +62,23 @@ def audit_wallet(account, position_risk, ledger_trades):
     if maximum_wallet_error > USDT_QUANTUM * max(1, len(account_positions)):
         raise ValueError("USDT cash, marked equity and position PnL disagree")
 
+    for symbol, row in account_positions.items():
+        risk = risk_positions[symbol]
+        if (
+            amount(risk, "positionAmt") != amount(row, "positionAmt")
+            or int(row["updateTime"]) != int(risk["updateTime"])
+            or risk["marginAsset"] != "USDT"
+            or min(amount(risk, "entryPrice"), amount(risk, "markPrice")) <= 0
+        ):
+            raise ValueError("Position changed between the account and risk snapshots")
+    return wallet, account_positions, risk_positions, maximum_wallet_error
+
+
+def audit_wallet(account, position_risk, ledger_trades):
+    """Reconcile saved positions and prove how gross USDT equity is decomposed."""
+    _, account_positions, risk_positions, maximum_wallet_error = reconcile_wallet_inventory(
+        account, position_risk, ledger_trades
+    )
     maximum_mark_move_bps = Decimal(0)
     maximum_mark_error_usdt = Decimal(0)
     for symbol, row in account_positions.items():
@@ -69,13 +86,6 @@ def audit_wallet(account, position_risk, ledger_trades):
         quantity = amount(row, "positionAmt")
         entry = amount(risk, "entryPrice")
         risk_mark = amount(risk, "markPrice")
-        if (
-            amount(risk, "positionAmt") != quantity
-            or int(row["updateTime"]) != int(risk["updateTime"])
-            or risk["marginAsset"] != "USDT"
-            or min(entry, risk_mark) <= 0
-        ):
-            raise ValueError("Position changed between the account and risk snapshots")
 
         # Use the mark embedded in each response. The two requests need not share a mark.
         account_notional = amount(row, "notional")

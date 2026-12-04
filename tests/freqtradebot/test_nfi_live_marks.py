@@ -15,6 +15,7 @@ from research.crypto.nfi_tail_risk_20261201.first_rebuy_forward_marks import (
     WalletMark,
     assess_repeated_add,
 )
+from research.crypto.nfi_tail_risk_20261201.first_rebuy_live_account_audit import audit_wallet
 from research.crypto.nfi_tail_risk_20261201.first_rebuy_live_feed import (
     LiveWalletCollector,
     LiveWalletJournal,
@@ -169,6 +170,17 @@ def test_wallet_capture_rejects_same_bucket_cash_updates(partially_reduced_campa
         journal.publish(basis)
     with pytest.raises(ValueError, match="different account"):
         LiveWalletJournal(tmp_path, "different-wallet").read(clock)
+
+    # Binance can return a current mark and PnL rounded at different precisions.
+    # The independently priced historical basis depends on the settled data.
+    quote = observation.position_risk[0]
+    quote.update(entryPrice="100.0000000000", markPrice="110.00000002")
+    ledger = [{"pair": trade.pair, "amount": trade.amount, "is_short": trade.is_short}]
+    with pytest.raises(ValueError, match="Reported unrealized PnL differs"):
+        audit_wallet(account, observation.position_risk, ledger)
+    assert capture_live_wallet(
+        clock, observation, [trade], {trade.id: executions}, {trade.id: funding}
+    ) == basis
 
     asset["updateTime"] = start
     with pytest.raises(ValueError, match="balance update before the mark boundary"):

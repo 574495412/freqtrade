@@ -9,7 +9,7 @@ from freqtrade.exchange.binance import BinanceFundingHistory, BinanceMarginObser
 from freqtrade.persistence import Trade
 
 from .first_rebuy_forward_marks import STEP, freeze_inventory, utc_clock
-from .first_rebuy_live_account_audit import amount, audit_wallet, one_way_positions
+from .first_rebuy_live_account_audit import amount, reconcile_wallet_inventory
 
 
 @dataclass(frozen=True)
@@ -184,8 +184,11 @@ def capture_live_wallet(
         raise ValueError("USDT wallet lacked a verified balance update before the mark boundary")
     trades = tuple(trades)
     ledger = [{"pair": t.pair, "amount": t.amount, "is_short": t.is_short} for t in trades]
-    audit_wallet(observation.account, observation.position_risk, ledger)
-    live_risk = one_way_positions(observation.position_risk)
+    # The actual mark is applied from the prior candle after capture. The account and
+    # position-risk endpoints' current PnL and mark values can be updated independently.
+    wallet, _, live_risk, _ = reconcile_wallet_inventory(
+        observation.account, observation.position_risk, ledger
+    )
     campaigns = tuple(
         reconcile_live_campaign(
             trade,
@@ -196,4 +199,4 @@ def capture_live_wallet(
         )
         for trade in trades
     )
-    return LiveWalletBasis(clock, amount(asset, "walletBalance"), campaigns)
+    return LiveWalletBasis(clock, wallet, campaigns)
