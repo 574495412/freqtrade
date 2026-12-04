@@ -7,7 +7,10 @@ import pytest
 
 from deploy.nfi80_rebuy_cap_paper import live_tail_risk_cutover as risk
 from deploy.nfi80_rebuy_cap_paper import live_wallet_observer
-from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostTailRisk import ENTRY_NAV
+from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostTailRisk import (
+    ENTRY_NAV,
+    read_opening_reconstruction,
+)
 from research.crypto.nfi_execution_parity_20261130.replay import save
 
 
@@ -153,6 +156,17 @@ def test_precheck_requires_causal_anchor_for_an_existing_long(monkeypatch, tmp_p
         risk.require_open_trade_anchors(ledger)
 
     anchor = {"opened": opened.isoformat(), "clock": "2026-12-04T00:00:00+00:00", "nav_usdt": 1000}
+    reconstructed = save(
+        tmp_path / "reconstruction.json",
+        {"account_scope": "verified-account", "anchors": {"17": {**anchor, "nav_usdt": "1000.0"}}},
+    )
+    with pytest.raises(ValueError, match="another account"):
+        read_opening_reconstruction(reconstructed, "different-account")
+    risk.require_open_trade_anchors(
+        ledger, read_opening_reconstruction(reconstructed, "verified-account")
+    )
+    with sqlite3.connect(ledger) as database:
+        assert database.execute("select count(*) from trade_custom_data").fetchone() == (0,)
     with sqlite3.connect(ledger) as database:
         database.execute(
             "insert into trade_custom_data values (?, ?, ?)", (17, ENTRY_NAV, json.dumps(anchor))

@@ -31,6 +31,31 @@ ENTRY_NAV = "nfi_v4_first_rebuy_entry_nav"
 VARIANT = "native_v4_first_rebuy_partial"
 
 
+def read_opening_reconstruction(reference, account):
+    if reference is None:
+        return {}
+    evidence = read_verified(reference)
+    if evidence["account_scope"] != account:
+        raise ValueError("Reconstructed openings belong to another account")
+    return evidence["anchors"]
+
+
+def validated_opening_nav(trade, row):
+    entries = trade.select_filled_orders(trade.entry_side)
+    opened = utc_clock(row["opened"])
+    clock = utc_clock(row["clock"])
+    nav = float(row["nav_usdt"])
+    if (
+        not entries
+        or opened != utc_clock(entries[0].order_filled_utc)
+        or clock != opened.floor(STEP) - STEP
+        or not isfinite(nav)
+        or nav <= 0
+    ):
+        raise ValueError("Live trade contains an invalid opening NAV")
+    return WalletMark(clock, nav, ())
+
+
 class NFIManualFlatBoostTailRisk(PostDeriskEntryLimit, NFIManualFlatBoostRebuyCap):
     def version(self):
         return f"{super().version()}-{VARIANT}"
@@ -92,10 +117,14 @@ class NFIManualFlatBoostTailRisk(PostDeriskEntryLimit, NFIManualFlatBoostRebuyCa
         directory = Path(setup["journal_dir"]).resolve(strict=True)
         if not directory.is_dir() or directory.stat().st_mode & 0o077:
             raise ValueError("Wallet journal directory must be private")
-        journal = LiveWalletJournal(directory, account_scope(self.config))
+        scope = account_scope(self.config)
+        journal = LiveWalletJournal(directory, scope)
         bucket = utc_clock(datetime.now(UTC)).floor(STEP) - STEP
         if journal.read(bucket) is None:
             raise ValueError("No verified account basis for the preceding five-minute bucket")
+        self._legacy_openings = read_opening_reconstruction(
+            setup.get("opening_reconstruction"), scope
+        )
         self.attach_verified_risk_inputs(qualification, journal)
 
     def informative_pairs(self):
@@ -137,6 +166,8 @@ class NFIManualFlatBoostTailRisk(PostDeriskEntryLimit, NFIManualFlatBoostRebuyCa
             return
         opened = utc_clock(entries[0].order_filled_utc)
         anchor = self._recent_marks.get(opened.floor(STEP) - STEP)
+        if anchor is None:
+            anchor = self._entry_nav(trade)
         if anchor is not None:
             trade.set_custom_data(
                 ENTRY_NAV,
@@ -168,20 +199,8 @@ class NFIManualFlatBoostTailRisk(PostDeriskEntryLimit, NFIManualFlatBoostRebuyCa
     def _entry_nav(self, trade):
         row = trade.get_custom_data(ENTRY_NAV)
         if row is None:
-            return None
-        entries = trade.select_filled_orders(trade.entry_side)
-        opened = utc_clock(row["opened"])
-        clock = utc_clock(row["clock"])
-        nav = row["nav_usdt"]
-        if (
-            not entries
-            or opened != utc_clock(entries[0].order_filled_utc)
-            or clock != opened.floor(STEP) - STEP
-            or not isfinite(nav)
-            or nav <= 0
-        ):
-            raise ValueError("Live trade contains an invalid persisted entry NAV")
-        return WalletMark(clock, nav, ())
+            row = getattr(self, "_legacy_openings", {}).get(str(trade.id))
+        return validated_opening_nav(trade, row) if row is not None else None
 
     def adjust_trade_position(self, trade, current_time, *args, **kwargs):
         try:

@@ -8,7 +8,6 @@ import sqlite3
 import subprocess
 from contextlib import closing
 from datetime import UTC, datetime
-from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
@@ -56,50 +55,53 @@ def load_setup(path):
     directory = Path(setup["journal_dir"]).resolve(strict=True)
     if not directory.is_dir() or directory.stat().st_mode & 0o077:
         raise ValueError("The verified wallet journal must be private")
-    return setup["historical_qualification"], directory
+    return setup, directory
 
 
 def worker_overlay(path, *, initial_state):
-    qualification, journal = load_setup(path)
+    setup, journal = load_setup(path)
+    inputs = {
+        "historical_qualification": setup["historical_qualification"],
+        "journal_dir": str(journal),
+    }
+    if "opening_reconstruction" in setup:
+        inputs["opening_reconstruction"] = setup["opening_reconstruction"]
     return {
         "strategy": STRATEGY,
         "max_open_trades": 14,
         "initial_state": initial_state,
-        "nfi_live_risk": {"historical_qualification": qualification, "journal_dir": str(journal)},
+        "nfi_live_risk": inputs,
     }
 
 
-def require_open_trade_anchors(ledger):
+def require_open_trade_anchors(ledger, reconstructed=None):
     from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import read_native_positions
-    from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostTailRisk import ENTRY_NAV
-    from research.crypto.nfi_tail_risk_20261201.first_rebuy_forward_marks import STEP, utc_clock
+    from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostTailRisk import (
+        ENTRY_NAV,
+        validated_opening_nav,
+    )
 
     longs = [trade for trade in read_native_positions(ledger) if not trade.is_short]
     if not longs:
         return
     with closing(sqlite3.connect(f"{ledger.resolve().as_uri()}?mode=ro", uri=True)) as reader:
         for trade in longs:
-            entries = trade.select_filled_orders(trade.entry_side)
             stored = reader.execute(
                 "SELECT cd_value FROM trade_custom_data WHERE ft_trade_id = ? AND cd_key = ?",
                 (trade.id, ENTRY_NAV),
             ).fetchone()
-            if not entries or entries[0].order_filled_utc is None or stored is None:
+            anchor = json.loads(stored[0]) if stored else (reconstructed or {}).get(str(trade.id))
+            if anchor is None:
                 raise ValueError("An existing long lacks its verified opening wallet mark")
-            anchor = json.loads(stored[0])
-            opened = utc_clock(entries[0].order_filled_utc)
-            if (
-                utc_clock(anchor["opened"]) != opened
-                or utc_clock(anchor["clock"]) != opened.floor(STEP) - STEP
-                or not isfinite(anchor["nav_usdt"])
-                or anchor["nav_usdt"] <= 0
-            ):
-                raise ValueError("An existing long has an invalid opening wallet mark")
+            validated_opening_nav(trade, anchor)
 
 
 def check(path):
     from deploy.mainnet_100_20261109.manual import verify
     from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import account_scope, config_for_observer
+    from deploy.nfi80_rebuy_cap_paper.strategy.NFIManualFlatBoostTailRisk import (
+        read_opening_reconstruction,
+    )
     from deploy.nfi80_selected.strategy.NFISelectedPaper import snapshot_pairs
     from freqtrade.configuration.config_validation import validate_config_consistency
     from freqtrade.enums import RunMode
@@ -121,10 +123,14 @@ def check(path):
         raise ValueError("A current native pair selection is required")
     overlay = worker_overlay(path, initial_state="stopped")
     directory = Path(overlay["nfi_live_risk"]["journal_dir"])
-    journal = LiveWalletJournal(directory, account_scope(config_for_observer(incumbent.ACCOUNT)))
+    scope = account_scope(config_for_observer(incumbent.ACCOUNT))
+    journal = LiveWalletJournal(directory, scope)
     if journal.read(utc_clock(now).floor(STEP) - STEP) is None:
         raise ValueError("No verified wallet basis at the preceding five-minute boundary")
-    require_open_trade_anchors(incumbent.ACCOUNT / "trades.sqlite")
+    reconstructed = read_opening_reconstruction(
+        overlay["nfi_live_risk"].get("opening_reconstruction"), scope
+    )
+    require_open_trade_anchors(incumbent.ACCOUNT / "trades.sqlite", reconstructed)
     with TemporaryDirectory(prefix="nfi-risk-cutover-check-") as scratch:
         for key in ("api_server", "telegram", "webhook"):
             config.pop(key, None)
