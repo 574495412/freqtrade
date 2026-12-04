@@ -1,0 +1,9 @@
+[Unit]
+Description=Collect the NFI V4 wallet basis every five minutes (%i)
+
+[Timer]
+OnCalendar=*-*-* *:00/5:15 UTC
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

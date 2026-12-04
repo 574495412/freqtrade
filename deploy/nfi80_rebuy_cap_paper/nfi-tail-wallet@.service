@@ -1,0 +1,16 @@
+[Unit]
+Description=Read-only NFI V4 wallet journal (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=freqtrade
+Group=freqtrade
+WorkingDirectory=/opt/freqtrade-nfi-v4-%i
+ExecStart=/opt/freqtrade/.venv-paper/bin/python -B -m deploy.nfi80_rebuy_cap_paper.live_wallet_observer /opt/freqtrade/user_data/deployment/nfi-v4-tail-risk-%i/wallet-journal
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=320M
+OOMPolicy=stop
+TimeoutStartSec=120
