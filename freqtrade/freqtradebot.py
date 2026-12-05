@@ -335,6 +335,8 @@ class FreqtradeBot(LoggingMixin):
         with self._measure_execution:
             self.strategy.analyze(self.active_pair_whitelist)
 
+        self.exchange.set_entry_routing_active(True)
+
         with self._exit_lock:
             # Check for exchange cancellations, timeouts and user requested replace
             self.manage_open_orders()
@@ -360,6 +362,14 @@ class FreqtradeBot(LoggingMixin):
             self.enter_positions(free_trade_slots)
         self._schedule.run_pending()
         Trade.commit()
+        leo_settings = self.config["exchange"].get("shared_usdm_margin", {}).get("leo_worker", {})
+        if self.state == State.RUNNING and leo_settings.get("full_grid_budget"):
+            self.exchange.publish_nfi_reserve(
+                Trade.get_open_trades(),
+                self.wallets.get_available_stake_amount(),
+                self.wallets.get_total_stake_amount(),
+                self.config["max_open_trades"],
+            )
         # Custom data commits on every write - so ending a read session is safe.
         _CustomData.session.rollback()
         self.rpc.process_msg_queue(self.dataprovider._msg_queue)
@@ -369,6 +379,7 @@ class FreqtradeBot(LoggingMixin):
         """
         Close all orders that were left open
         """
+        self.exchange.set_entry_routing_active(False)
         if self.config.get("cancel_open_orders_on_exit"):
             self.cancel_all_open_orders()
 
@@ -2578,6 +2589,8 @@ class FreqtradeBot(LoggingMixin):
 
         trade = self._update_trade_after_fill(trade, order_obj, send_msg)
         Trade.commit()
+        if order_obj.ft_order_side == trade.entry_side and not order_obj.ft_is_open:
+            self.exchange.reconcile_entry_margin(trade.pair, order_id)
 
         self.order_close_notify(trade, order_obj, stoploss_order, send_msg)
 

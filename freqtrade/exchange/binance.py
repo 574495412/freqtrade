@@ -5,7 +5,7 @@ import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import ccxt
 from dateutil.relativedelta import relativedelta
@@ -36,6 +36,9 @@ from freqtrade.util.datetime_helpers import dt_from_ts, dt_ts
 
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from freqtrade.exchange.binance_shared_margin import BinanceSharedMarginAdmission
 
 
 class BinanceFundingPayment(NamedTuple):
@@ -109,6 +112,7 @@ class Binance(Exchange):
         },
     }
     _can_use_data_download_fast = True
+    _shared_usdm_entry: "BinanceSharedMarginAdmission | None" = None
 
     _supported_trading_mode_margin_pairs: list[tuple[TradingMode, MarginMode]] = [
         (TradingMode.SPOT, MarginMode.NONE),
@@ -121,6 +125,39 @@ class Binance(Exchange):
         super().__init__(*args, **kwargs)
         self._spot_delist_schedule_cache: FtTTLCache = FtTTLCache(maxsize=100, ttl=300)
         self._entry_cooling_off: FtTTLCache = FtTTLCache(maxsize=1024, ttl=30)
+        settings = self._config["exchange"].get("shared_usdm_margin")
+        if settings is not None:
+            from freqtrade.exchange.binance_shared_margin import BinanceSharedMarginAdmission
+
+            self._shared_usdm_entry = BinanceSharedMarginAdmission(self, settings)
+
+    def _submit_order_wire(
+        self, pair, ordertype, side, amount, price, params, *, leverage, reduce_only
+    ) -> CcxtOrder:
+        admission = self._shared_usdm_entry
+        if admission is not None and not reduce_only:
+            params = admission.prepare(pair, ordertype, side, amount, price, params, leverage)
+        return super()._submit_order_wire(
+            pair, ordertype, side, amount, price, params, leverage=leverage, reduce_only=reduce_only
+        )
+
+    def reconcile_entry_margin(self, pair: str, order_id: str) -> None:
+        if self._shared_usdm_entry is not None:
+            self._shared_usdm_entry.reconcile_observed_terminal(pair, order_id)
+
+    def set_entry_routing_active(self, active: bool) -> None:
+        if self._shared_usdm_entry is not None:
+            self._shared_usdm_entry.set_hype_routing_active(active)
+
+    def publish_nfi_reserve(self, trades, free_stake, total_stake, slots) -> None:
+        if self._shared_usdm_entry is not None:
+            self._shared_usdm_entry.publish_nfi_reserve(trades, free_stake, total_stake, slots)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self.set_entry_routing_active(False)
 
     def entry_order_meets_min_notional(
         self, pair: str, amount: float, price: float, ordertype: str
@@ -283,6 +320,8 @@ class Binance(Exchange):
             with self._cache_lock:
                 if pair in self._entry_cooling_off:
                     raise EntryOrderDeferred(f"{pair}: Binance entry cooling-off retry delay")
+            if self._shared_usdm_entry is not None:
+                self._shared_usdm_entry.reconcile_before_increase(pair, ordertype)
         try:
             return super().create_order(
                 pair=pair,

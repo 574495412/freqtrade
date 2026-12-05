@@ -1570,13 +1570,15 @@ class Exchange(LoggingMixin):
                     )
                 self._lev_prep(pair, leverage, side, accept_fail=not initial_order)
 
-            order = self._api.create_order(
+            order = self._submit_order_wire(
                 pair,
                 ordertype,
                 side,
                 amount,
                 rate_for_order,
                 params,
+                leverage=leverage,
+                reduce_only=reduceOnly,
             )
             if order.get("status") is None or (
                 order.get("status") in ("closed", "expired")
@@ -1614,6 +1616,18 @@ class Exchange(LoggingMixin):
             ) from e
         except ccxt.BaseError as e:
             raise OperationalException(e) from e
+
+    def _submit_order_wire(
+        self, pair, ordertype, side, amount, price, params, *, leverage, reduce_only
+    ) -> CcxtOrder:
+        """Submit after exchange precision and leverage setup."""
+        return self._api.create_order(pair, ordertype, side, amount, price, params)
+
+    def reconcile_entry_margin(self, pair: str, order_id: str) -> None:
+        """Observe a terminal entry after the native trade and order have been committed."""
+
+    def set_entry_routing_active(self, active: bool) -> None:
+        """Publish entry ownership while the native trading loop is running, if configured."""
 
     def stoploss_adjust(self, stop_loss: float, order: CcxtOrder, side: str) -> bool:
         """

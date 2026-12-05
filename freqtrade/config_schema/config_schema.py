@@ -1024,6 +1024,32 @@ CONF_SCHEMA = {
                     "items": {"type": "string"},
                     "uniqueItems": True,
                 },
+                "shared_usdm_margin": {
+                    "description": "Optional shared-wallet admission for Binance USDT futures entries.",
+                    "type": "object",
+                    "properties": {
+                        "ledger": {"type": "string", "minLength": 1},
+                        "account_scope": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "fee_buffer_bps": {"type": "number", "minimum": 0},
+                        "leo_worker": {
+                            "type": "object",
+                            "properties": {
+                                "credentials": {"type": "string", "minLength": 1},
+                                "journal": {"type": "string", "minLength": 1},
+                                "poll_seconds": {"type": "number", "exclusiveMinimum": 0},
+                                "reserve_for_incumbent_usdt": {"type": "number", "minimum": 0},
+                                "max_position_notional_usdt": {"type": "number", "exclusiveMinimum": 0},
+                                "margin_type": {"enum": ["CROSSED", "ISOLATED"]},
+                                "entries_paused": {"type": "boolean"},
+                                "full_grid_budget": {"type": "boolean"},
+                            },
+                            "required": ["credentials", "journal"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["ledger", "account_scope", "fee_buffer_bps"],
+                    "additionalProperties": False,
+                },
                 "log_responses": {
                     "description": (
                         "Log responses from the exchange."
