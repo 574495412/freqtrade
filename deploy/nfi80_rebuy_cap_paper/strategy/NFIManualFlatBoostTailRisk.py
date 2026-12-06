@@ -126,7 +126,7 @@ class NFIManualFlatBoostTailRisk(PostDeriskEntryLimit, NFIManualFlatBoostRebuyCa
         journal = LiveWalletJournal(directory, scope)
         bucket = utc_clock(datetime.now(UTC)).floor(STEP) - STEP
         if journal.read(bucket) is None:
-            raise ValueError("No verified account basis for the preceding five-minute bucket")
+            logger.warning("No verified wallet basis for %s; NFI entries and increases are deferred", bucket)
         self._legacy_openings = read_opening_reconstruction(
             setup.get("opening_reconstruction"), scope
         )
@@ -188,7 +188,22 @@ class NFIManualFlatBoostTailRisk(PostDeriskEntryLimit, NFIManualFlatBoostRebuyCa
         if order.ft_order_side == trade.entry_side:
             self._record_entry_nav(trade)
 
+    def _has_current_wallet_mark(self, current_time):
+        mark = self._current_mark
+        return mark is not None and mark.clock == utc_clock(current_time).floor(STEP) - STEP
+
+    def confirm_trade_entry(
+        self, pair, order_type, amount, rate, time_in_force, current_time, entry_tag, side, **kwargs
+    ):
+        if not self._has_current_wallet_mark(current_time):
+            return False
+        return super().confirm_trade_entry(
+            pair, order_type, amount, rate, time_in_force, current_time, entry_tag, side, **kwargs
+        )
+
     def confirm_position_increase(self, trade, amount, current_time, **kwargs):
+        if not self._has_current_wallet_mark(current_time):
+            return False
         if not super().confirm_position_increase(trade, amount, current_time, **kwargs):
             return False
         if trade.is_short:

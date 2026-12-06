@@ -75,7 +75,7 @@ def test_live_tail_risk_refuses_an_unattached_runtime(resolved_tail_risk_strateg
         strategy.attach_verified_risk_inputs(qualification, lambda _: None)
 
 
-def test_live_startup_resolves_only_a_current_account_scoped_journal(
+def test_live_startup_awaits_wallet_mark_before_allowing_exposure(
     resolved_tail_risk_strategy, monkeypatch, tmp_path
 ):
     strategy, qualification = resolved_tail_risk_strategy
@@ -98,14 +98,20 @@ def test_live_startup_resolves_only_a_current_account_scoped_journal(
         "journal_dir": str(location),
         "account_scope": scope,
     }
-    with pytest.raises(ValueError, match="No verified account basis"):
-        strategy.bot_start()
+    monkeypatch.setattr(NFIManualFlatBoostRebuyCap, "confirm_trade_entry", lambda *args: True)
+    monkeypatch.setattr(Trade, "get_trades_proxy", lambda **_: [])
+    strategy.bot_start()
+    now = clock + STEP
+    order = ("ADA/USDT:USDT", "limit", 2, 1, "GTC", now, None, "long")
+    assert not strategy.confirm_trade_entry(*order)
+    assert not strategy.confirm_position_increase(SimpleNamespace(is_short=True), 2, now)
     journal = LiveWalletJournal(location, scope)
     journal.publish(LiveWalletBasis(clock, Decimal(1000), ()))
 
-    strategy.bot_start()
+    strategy.bot_loop_start(now)
     assert strategy.system_v4_stops_enable is True
-    assert strategy._read_mark(clock).marked_equity_usdt == 1000
+    assert strategy.confirm_trade_entry(*order)
+    assert strategy._current_mark.marked_equity_usdt == 1000
 
 
 def test_live_strategy_routes_stops_clipping_and_both_entry_guards(
