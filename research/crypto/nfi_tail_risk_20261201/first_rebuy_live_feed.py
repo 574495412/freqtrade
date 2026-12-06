@@ -28,14 +28,16 @@ logger = logging.getLogger(__name__)
 class LiveWalletCollector:
     """Capture a boundary through the native Binance adapter. Run outside the bot loop."""
 
-    def __init__(self, exchange):
+    def __init__(self, exchange, *, read_leo_inventory=None):
         self.exchange = exchange
+        self.read_leo_inventory = read_leo_inventory
         self._executions = {}
 
     def capture(self, bucket, trades):
         clock = utc_clock(bucket)
         cutoff = clock.value // 1_000_000
         trades = tuple(trades)
+        leo = self.read_leo_inventory(clock) if self.read_leo_inventory is not None else None
         snapshot = self.exchange.observe_margin_account()
         executions = {}
         funding = {}
@@ -55,7 +57,7 @@ class LiveWalletCollector:
             first_ms = min(int(row["time"]) for row in rows)
             executions[trade.id] = rows
             funding[trade.id] = self.exchange.get_settled_funding(trade.pair, first_ms, cutoff)
-        basis = capture_live_wallet(clock, snapshot, trades, executions, funding)
+        basis = capture_live_wallet(clock, snapshot, trades, executions, funding, leo_inventory=leo)
         self._executions = active_cache
         return basis
 

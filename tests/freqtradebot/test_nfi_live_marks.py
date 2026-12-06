@@ -1,9 +1,13 @@
+import json
+import sqlite3
 from decimal import Decimal
+from hashlib import sha256
 from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 
+from deploy.nfi80_rebuy_cap_paper.live_wallet_observer import read_leo_inventory
 from freqtrade.exchange.binance import (
     BinanceFundingHistory,
     BinanceFundingPayment,
@@ -19,6 +23,7 @@ from research.crypto.nfi_tail_risk_20261201.first_rebuy_live_account_audit impor
 from research.crypto.nfi_tail_risk_20261201.first_rebuy_live_feed import (
     LiveWalletCollector,
     LiveWalletJournal,
+    LiveWalletMarkReader,
 )
 from research.crypto.nfi_tail_risk_20261201.first_rebuy_live_marks import (
     capture_live_wallet,
@@ -187,3 +192,64 @@ def test_wallet_capture_rejects_same_bucket_cash_updates(partially_reduced_campa
         capture_live_wallet(
             clock, observation, [trade], {trade.id: executions}, {trade.id: funding}
         )
+
+
+def test_shared_wallet_marks_verified_leo_without_assigning_its_trades_to_nfi(tmp_path):
+    clock = pd.Timestamp("2026-11-12T01:00:00Z")
+    cutoff = clock.value // 1_000_000
+    opened = cutoff - 20_000
+    path = tmp_path / "leo.sqlite"
+    scope = sha256(b"binance:usdm:USDT:mainnet:same-account").hexdigest()
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE grid_state(singleton INTEGER PRIMARY KEY,symbol TEXT,quantity TEXT);
+            INSERT INTO grid_state VALUES (1,'HYPEUSDT','2');
+            CREATE TABLE shared_margin_binding(
+                singleton INTEGER PRIMARY KEY,account_scope TEXT,environment TEXT
+            );
+            CREATE TABLE orders(client_id TEXT,side TEXT,broker_order_id INTEGER);
+            INSERT INTO orders VALUES ('leo-first','BUY',123);
+            CREATE TABLE fills(client_id TEXT,trade_id INTEGER,receipt TEXT);
+        """)
+        db.execute("INSERT INTO shared_margin_binding VALUES (1,?,'mainnet')", (scope,))
+        db.execute("INSERT INTO fills VALUES ('leo-first',456,?)", (json.dumps({
+            "symbol": "HYPEUSDT", "broker_order_id": 123, "trade_id": 456,
+            "timestamp_ms": opened, "quantity": "2", "commission_asset": "USDT",
+            "commission": "0.1", "realized_pnl": "0",
+        }),))
+    path.chmod(0o600)
+    exchange = Mock()
+    exchange._api.fapiPrivateV3GetBalance.return_value = [
+        {"asset": "USDT", "accountAlias": "same-account"}
+    ]
+    exchange._api.fapiPrivateGetCommissionRate.return_value = {
+        "symbol": "HYPEUSDT", "takerCommissionRate": "0.001"
+    }
+    exchange.get_settled_funding.return_value = BinanceFundingHistory(
+        "HYPE/USDT:USDT", opened, cutoff, ()
+    )
+    leo = read_leo_inventory(exchange, path, clock)
+    assert leo.quantity == 2 and leo.booked_usdt == Decimal("-0.1")
+    risk = {"symbol": "HYPEUSDT", "positionSide": "BOTH", "marginAsset": "USDT",
+            "positionAmt": "2", "entryPrice": "50", "markPrice": "55", "updateTime": opened}
+    asset = {"asset": "USDT", "walletBalance": "1000", "marginBalance": "1010",
+             "unrealizedProfit": "10", "updateTime": opened}
+    account = {"assets": [asset], "totalWalletBalance": "1000", "totalMarginBalance": "1010",
+               "totalUnrealizedProfit": "10", "positions": [{**risk, "unrealizedProfit": "10"}]}
+    observation = BinanceMarginObservation(cutoff + 1, cutoff + 2, account, [risk])
+    with pytest.raises(ValueError, match="Exchange position differs"):
+        capture_live_wallet(clock, observation, [], {}, {})
+    basis = capture_live_wallet(clock, observation, [], {}, {}, leo_inventory=leo)
+    journal = LiveWalletJournal(tmp_path, "nfi-test-account")
+    journal.publish(basis)
+    provider = Mock()
+    provider.ohlcv.return_value = pd.DataFrame({"date": [clock], "open": [55]})
+    reader = LiveWalletMarkReader(journal, provider)
+    assert reader.informative_pairs(clock)[0][0] == "HYPE/USDT:USDT"
+    assert reader(clock).marked_equity_usdt == pytest.approx(1009.89)
+
+    exchange._api.fapiPrivateV3GetBalance.return_value = [
+        {"asset": "USDT", "accountAlias": "other"}
+    ]
+    with pytest.raises(ValueError, match="does not belong"):
+        read_leo_inventory(exchange, path, clock)

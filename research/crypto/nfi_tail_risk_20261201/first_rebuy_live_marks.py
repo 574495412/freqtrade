@@ -12,6 +12,10 @@ from .first_rebuy_forward_marks import STEP, freeze_inventory, utc_clock
 from .first_rebuy_live_account_audit import amount, reconcile_wallet_inventory
 
 
+LEO_PAIR = "HYPE/USDT:USDT"
+LEO_SYMBOL = "HYPEUSDT"
+
+
 @dataclass(frozen=True)
 class LiveCampaign:
     trade_id: int
@@ -39,6 +43,15 @@ class LiveWalletBasis:
     clock: pd.Timestamp
     wallet_balance: Decimal
     campaigns: tuple[LiveCampaign, ...]
+
+
+@dataclass(frozen=True)
+class LeoWalletInventory:
+    opening_order_id: int
+    opened: pd.Timestamp
+    quantity: Decimal
+    exit_fee: Decimal
+    booked_usdt: Decimal
 
 
 def _reconcile_executions(trade, executions, before_ms):
@@ -171,7 +184,8 @@ def mark_live_wallet(bucket, decision, venue_wallet_balance, campaigns, marks):
 
 
 def capture_live_wallet(
-    bucket, observation: BinanceMarginObservation, trades, executions, funding
+    bucket, observation: BinanceMarginObservation, trades, executions, funding,
+    *, leo_inventory: LeoWalletInventory | None = None,
 ) -> LiveWalletBasis:
     """Bind margin observations to a five-minute boundary before any same-bucket cash events."""
     clock = utc_clock(bucket)
@@ -184,6 +198,11 @@ def capture_live_wallet(
         raise ValueError("USDT wallet lacked a verified balance update before the mark boundary")
     trades = tuple(trades)
     ledger = [{"pair": t.pair, "amount": t.amount, "is_short": t.is_short} for t in trades]
+    if leo_inventory is not None:
+        if (any(t.pair == LEO_PAIR for t in trades) or not leo_inventory.quantity.is_finite()
+                or leo_inventory.quantity <= 0):
+            raise ValueError("Expected separate, positive Leo inventory in the shared wallet")
+        ledger.append({"pair": LEO_PAIR, "amount": leo_inventory.quantity, "is_short": False})
     # The actual mark is applied from the prior candle after capture. The account and
     # position-risk endpoints' current PnL and mark values can be updated independently.
     wallet, _, live_risk, _ = reconcile_wallet_inventory(
@@ -199,4 +218,13 @@ def capture_live_wallet(
         )
         for trade in trades
     )
+    if leo_inventory is not None:
+        risk = live_risk[LEO_SYMBOL]
+        if not 0 < int(risk["updateTime"]) < start or leo_inventory.opened >= clock:
+            raise ValueError("Leo inventory lacks a signed update before the mark boundary")
+        campaigns += (LiveCampaign(
+            leo_inventory.opening_order_id, LEO_PAIR, leo_inventory.opened,
+            leo_inventory.quantity, amount(risk, "entryPrice"),
+            leo_inventory.exit_fee, leo_inventory.booked_usdt,
+        ),)
     return LiveWalletBasis(clock, wallet, campaigns)
