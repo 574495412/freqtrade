@@ -32,6 +32,15 @@ TZ = ZoneInfo("Asia/Shanghai")
 WINDOW = 300
 HEARTBEAT_MAX_AGE = 300
 RECOVERY_CONFIRMATION = 60
+HEADROOM_RECOVERY_CONFIRMATION = 600
+HEADROOM = "shared_headroom"
+SHARED_GUARD_FAULTS = {
+    HEADROOM,
+    "shared_cooldown",
+    "shared_cooldown_unknown",
+    "shared_http_418",
+    "shared_http_429",
+}
 ORDER_FAILURE = re.compile(
     r" - freqtrade\.freqtradebot - WARNING - Unable to "
     r"(?:(?P<entry>create trade for)|exit trade) "
@@ -174,9 +183,16 @@ def guard_fault(path, now):
         return {}
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
-            (until,) = conn.execute("SELECT cooldown FROM budget WHERE id=1").fetchone()
+            until, reason = conn.execute(
+                "SELECT cooldown, reason FROM budget WHERE id=1"
+            ).fetchone()
         if until > now:
             end = datetime.fromtimestamp(until, TZ).strftime("%m-%d %H:%M:%S")
+            if reason == "SHARED_IP_WEIGHT_HEADROOM":
+                return {HEADROOM: f"Binance 请求额度接近上限，本机暂缓请求至 {end}"}
+            if reason in ("HTTP_418", "HTTP_429"):
+                code = reason.removeprefix("HTTP_")
+                return {f"shared_http_{code}": f"Binance 返回 HTTP {code}，共享请求暂停至 {end}"}
             return {"shared_cooldown": f"交易所请求暂停至 {end}，请查看共享限流状态"}
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return {"shared_cooldown_unknown": "共享限流状态暂不可读"}
@@ -228,7 +244,7 @@ def observe(market, now, prior=None, root=LIVE):
     return result
 
 
-def health_transition(current, prior, now):
+def health_transition(current, prior, now, *, recovery_confirmation=RECOVERY_CONFIRMATION):
     incident = prior.get("incident")
     faults = current["faults"]
     if faults:
@@ -237,11 +253,12 @@ def health_transition(current, prior, now):
             return {"faults": previous, "clear_since": None, "clear_heartbeat": None}, None
         ledger = current.get("ledger")
         positions = ledger["open_trades"] if ledger is not None else None
+        title = "共享限流保护" if faults.keys() == {HEADROOM} else "交易异常"
         return {
             "faults": previous | faults,
             "clear_since": None,
             "clear_heartbeat": None,
-        }, health_message(current["market"], list(faults.values()), positions, True)
+        }, health_message(current["market"], list(faults.values()), positions, True, title=title)
     if incident is None:
         return None, None
     heartbeat = current.get("heartbeat")
@@ -250,9 +267,38 @@ def health_transition(current, prior, now):
     since = incident["clear_since"]
     if since is None:
         return {**incident, "clear_since": now, "clear_heartbeat": heartbeat}, None
-    if now - since < RECOVERY_CONFIRMATION or heartbeat <= incident["clear_heartbeat"]:
+    if now - since < recovery_confirmation or heartbeat <= incident["clear_heartbeat"]:
         return incident, None
     return None, health_message(current["market"], list(incident["faults"].values()), None, False)
+
+
+def shared_guard_transition(current, prior, now):
+    faults = {
+        key: detail
+        for snapshot in current.values()
+        for key, detail in snapshot["faults"].items()
+        if key in SHARED_GUARD_FAULTS
+    }
+    heartbeats = [snapshot.get("heartbeat") for snapshot in current.values()]
+    running = all(
+        snapshot.get("native_state") == "RUNNING"
+        and snapshot["faults"].keys() <= SHARED_GUARD_FAULTS
+        for snapshot in current.values()
+    )
+    previous = prior.get("incident") or {}
+    # A short quiet gap between successive candle refreshes is part of the same incident.
+    confirmation = (
+        HEADROOM_RECOVERY_CONFIRMATION
+        if HEADROOM in previous.get("faults", {})
+        else RECOVERY_CONFIRMATION
+    )
+    snapshot = {
+        "market": "shared_guard",
+        "faults": faults,
+        "native_state": "RUNNING" if running else None,
+        "heartbeat": min(heartbeats) if None not in heartbeats else None,
+    }
+    return health_transition(snapshot, prior, now, recovery_confirmation=confirmation)
 
 
 class RuntimeMonitor:
@@ -270,13 +316,36 @@ class RuntimeMonitor:
             ).fetchone()
         previous = json.loads(row[0]) if row else {}
         current = {m: self.observer(m, now, previous.get(m)) for m in ("spot", "futures")}
+        shared_incident, shared_alert = shared_guard_transition(
+            current, previous.get("shared_guard", {}), now
+        )
         # Reads of the trading DB and logs stay outside the outbox write lock.
         # Only this observer writes the cursor. Event and cursor commit together.
         with self.outbox.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if shared_alert is not None:
+                self.outbox.enqueue(shared_alert, now=now, connection=conn)
             for market, snapshot in current.items():
                 prior = previous.get(market, {})
-                snapshot["incident"], alert = health_transition(snapshot, prior, now)
+                incident = prior.get("incident")
+                if incident:
+                    # Before shared incidents had their own cursor, each market stored a duplicate.
+                    faults = {
+                        key: detail
+                        for key, detail in incident["faults"].items()
+                        if key not in SHARED_GUARD_FAULTS
+                    }
+                    prior = {
+                        **prior, "incident": {**incident, "faults": faults} if faults else None
+                    }
+                market_faults = {
+                    key: detail
+                    for key, detail in snapshot["faults"].items()
+                    if key not in SHARED_GUARD_FAULTS
+                }
+                snapshot["incident"], alert = health_transition(
+                    {**snapshot, "faults": market_faults}, prior, now
+                )
                 if alert is not None:
                     self.outbox.enqueue(alert, now=now, connection=conn)
                 ledger = snapshot.get("ledger")
@@ -298,11 +367,12 @@ class RuntimeMonitor:
                     )
                 else:
                     snapshot["order_alerts"] = prior.get("order_alerts", [])
+            persisted = {**current, "shared_guard": {"incident": shared_incident}}
             conn.execute(
                 """INSERT INTO observations(name,snapshot,updated) VALUES (?,?,?)
                    ON CONFLICT(name) DO UPDATE
                    SET snapshot=excluded.snapshot,updated=excluded.updated""",
-                (VERSION, json.dumps(current), now),
+                (VERSION, json.dumps(persisted), now),
             )
         self.last_check = now
         self.error = None

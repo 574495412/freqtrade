@@ -2,6 +2,7 @@
 
 # ruff: noqa: S101, RUF001 -- Pytest and Chinese notification fixtures.
 
+import hashlib
 import json
 import sqlite3
 from datetime import datetime
@@ -13,6 +14,7 @@ from deploy.live_prepare_20261109.notification_monitor import (
     ROOT,
     TZ,
     RuntimeMonitor,
+    guard_fault,
     ledger_snapshot,
     log_snapshot,
     observe,
@@ -22,6 +24,12 @@ from deploy.live_prepare_20261109.notify_relay import Outbox
 from deploy.live_prepare_20261109.prepare import webhook_config
 from freqtrade.enums import RPCMessageType
 from freqtrade.rpc.webhook import Webhook
+
+
+def test_release_pins_the_notification_monitor():
+    source = "deploy/live_prepare_20261109/notification_monitor.py"
+    release = json.loads((ROOT / "deploy/release.json").read_text())
+    assert release["files"][source] == hashlib.sha256((ROOT / source).read_bytes()).hexdigest()
 
 
 def messages(box):
@@ -340,6 +348,44 @@ def test_state_and_notification_are_atomic_on_enqueue_failure(tmp_path, monkeypa
 
 def message_text(box):
     return [json.loads(row["payload"])["text"]["content"] for row in messages(box)]
+
+
+def test_shared_guard_coalesces_candle_cycles_and_escalates_exchange_limits(tmp_path):
+    box = Outbox(tmp_path / "queue.sqlite")
+    path = tmp_path / "guard.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE budget (id INTEGER PRIMARY KEY, cooldown REAL, reason TEXT)")
+        conn.execute("INSERT INTO budget VALUES (1, 160, 'SHARED_IP_WEIGHT_HEADROOM')")
+
+    def observer(market, now, prior):
+        result = snapshot(market, now)
+        result["faults"].update(guard_fault(path, now))
+        return result
+
+    monitor = RuntimeMonitor(box, observer)
+    monitor.poll(100)
+    for market in ("spot", "futures"):
+        assert monitor.markets[market]["faults"] == ["shared_headroom"]
+    monitor.poll(170)
+    monitor.poll(230)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE budget SET cooldown=460")
+    monitor = RuntimeMonitor(box, observer)
+    monitor.poll(400)
+    assert len(message_text(box)) == 1
+    assert "现货与合约｜共享限流保护" in message_text(box)[0]
+
+    for now, code in [(480, 429), (510, 418)]:
+        with sqlite3.connect(path) as conn:
+            conn.execute("UPDATE budget SET cooldown=?, reason=?", (now + 60, f"HTTP_{code}"))
+        monitor.poll(now)
+        assert f"Binance 返回 HTTP {code}" in message_text(box)[-1]
+    assert len(message_text(box)) == 3
+    monitor.poll(580)
+    monitor.poll(1179)
+    assert len(message_text(box)) == 3
+    monitor.poll(1180)
+    assert len(message_text(box)) == 4 and "监控恢复" in message_text(box)[-1]
 
 
 def test_native_ledger_events_catch_up_and_do_not_repeat_after_restart(tmp_path):

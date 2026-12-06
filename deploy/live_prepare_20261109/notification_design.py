@@ -127,9 +127,9 @@ def fill_message(market, order, evidence=None):
     return text_message("\n".join(lines))
 
 
-def health_message(market, details, positions, active):
-    label = LABELS[market]
+def health_message(market, details, positions, active, *, title="交易异常"):
+    label = "现货与合约" if market == "shared_guard" else LABELS[market]
     if not active:
         return text_message(f"{label}｜监控恢复\n此前：{'、'.join(details)}")
     exposure = f"｜账本持仓 {positions}" if positions is not None else ""
-    return text_message(f"{label}｜交易异常{exposure}\n" + "\n".join(details))
+    return text_message(f"{label}｜{title}{exposure}\n" + "\n".join(details))
