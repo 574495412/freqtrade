@@ -2,7 +2,8 @@
 Description=Collect the NFI V4 wallet basis every five minutes (%i)
 
 [Timer]
-OnCalendar=*-*-* *:00/5:15 UTC
+# Keep the capture in the same five-minute bucket, after trading candles and selector start.
+OnCalendar=*-*-* *:02/5:05 UTC
 AccuracySec=1s
 
 [Install]
