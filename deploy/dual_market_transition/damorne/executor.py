@@ -28,6 +28,8 @@ def millis():
 def request_weight(method, route, params):
     """USD-M signed reads only. Retain the existing conservative write/spot budget."""
     if method == "GET":
+        if route == "/fapi/v1/income":
+            return 30
         if route in {"/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders"}:
             return 1 if params.get("symbol") == SYMBOL else 40
         if route in {
@@ -63,6 +65,7 @@ class Binance:
         if params.get("symbol") != SYMBOL or (method, route) not in {
             ("GET", ORDER),
             ("GET", TRADES),
+            ("GET", "/fapi/v1/income"),
             ("POST", ORDER),
             ("DELETE", ORDER),
             ("GET", "/fapi/v1/symbolConfig"),

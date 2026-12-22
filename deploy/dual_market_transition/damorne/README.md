@@ -39,3 +39,11 @@ Use bridge609 0 to reconcile a single initial account snapshot without starting 
 ## NFI entry freeze
 
 98-damorne-pause.conf is a systemd service drop-in for freqtrade-live-spot and freqtrade-live-futures. It changes the initial state on next start only. Reloading systemd does not change running bot state. Keep both services alive for owned exits and embedded Leo. Require full_grid_budget off because paused workers do not publish the running NFI reserve. Verify the new worker PID, its initial state, the PAUSED log transition and the independent Leo heartbeat before declaring takeover. The drop-in does not enable DAmorné. Removing this specific drop-in and reloading systemd only restores the previous startup configuration.
+
+## Continuous callbacks and current limits
+
+watch609 PRIVATE_DIRECTORY keeps a read-only SQLite clock log, with an exclusive process lock. It calls the native signal clock with a hypothetical flat 99 USDT account and does not assign funds. It backs off after input failures and starts a new observation window. Do not infer fill or account parity from this log.
+
+production609 without arguments performs a disposable signed GET-only startup check. It needs the same Python module search path as the running futures worker in addition to the release deploy directory. The two latest NFI states must be PAUSED, the Leo and HYPE file locks held and the incumbent ledgers clear except for UNI. Never log the credentials or the worker environment.
+
+runner609.run_account uses a single account owner and a blocking market callback. The production binding requires explicit write authorization, one private persistent directory and the shared Leo ledger. Flat restarts require fully reconciled orders and no interrupted decision. On unconfirmed fills, stale clocks or feed failure, the loop fails closed to new decisions. It does not flatten open risk, restore a live position book after a process crash or guarantee cancellation deadlines during delayed exchange responses. The spot leg currently mirrors only immediately confirmed long deltas subject to the spot cash limit. Later passive fills still require reconciliation. Do not enable funded routing while these limitations and the observed tape gaps remain unresolved.

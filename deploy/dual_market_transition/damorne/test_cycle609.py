@@ -1,0 +1,111 @@
+from decimal import Decimal as D
+from unittest import TestCase
+from unittest.mock import Mock
+from threading import Event
+from .cycle609 import Cycle, notify_fills, spot_leg
+from .executor import Executor
+from .stream609 import Stream, KEY
+from .watch609 import seed
+from .spot import SpotExecutor
+from .bridge609 import AccountClock
+from .state609 import history
+
+
+class TestCycle(TestCase):
+    def setUp(self):
+        self.f = Executor(Mock(scope="f"), ":memory:")
+        self.s = SpotExecutor(Mock(scope="s"), ":memory:")
+        self.addCleanup(self.f.book.db.close)
+        self.addCleanup(self.s.db.close)
+        self.a = AccountClock(self.f, Mock(), self.s, 500)
+        self.cash = dict(free_cash=D(100), free_base=D(0), working=False)
+        self.a.snapshot = Mock(return_value=(seed(), [], self.cash))
+        self.cut = Mock(return_value=True)
+        self.worker = Cycle(self.a, Mock(), Mock(), self.cut, lambda: 0, Event(), lambda: 2000)
+        self.worker.recover = Mock()
+        self.worker.initialize(40)
+        self.stream = Stream(1000)
+        self.stream.asof = 1000
+        self.stream.engine = Mock()
+        self.stream.engine.limits = {"SHORT": 20}
+        self.stream.engine.hedge_tape_decision_clocks.return_value = [1000]
+        self.order = dict(
+            target_quantity=32.54,
+            limit_price=37.80,
+            execution="aggressive",
+            ttl_ms=10000,
+            delay_ms=1000,
+        )
+        self.stream.engine.select_hedge_tape_clock_orders.return_value = {
+            KEY: {"SHORT": self.order}
+        }
+
+    def test_route_and_dedupe(self):
+        w = self.worker
+        w(self.stream, 1000, 38)
+        e = w.route.dispatch.call_args.args[0]
+        self.assertEqual((e["entry_leverage"], e["quantity"], e["side"]), (20, "32.54", "sell"))
+        self.assertEqual(history(self.f.book.db)[0], 0)
+        with self.assertRaises(ValueError):
+            w(self.stream, 1000, 38)
+        w.route.dispatch.assert_called_once()
+        self.s.venue.request.assert_not_called()
+
+    def test_uncertain_no_retry(self):
+        w = self.worker
+        w.route.dispatch.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            w(self.stream, 1000, 38)
+        with self.assertRaises(ValueError):
+            w.initialize(38)
+        with self.assertRaises(ValueError):
+            w(self.stream, 1000, 38)
+        w.route.dispatch.assert_called_once()
+
+    def test_cutover_lost(self):
+        self.cut.return_value = False
+        with self.assertRaises(ValueError):
+            self.worker(self.stream, 1000, 38)
+        self.worker.route.dispatch.assert_not_called()
+
+    def test_spot_budget(self):
+        def leg(side, q, held=0):
+            return spot_leg(
+                dict(side=side, quantity=q, position_side="LONG", limit_price=40),
+                D(held),
+                D("1.75"),
+                100,
+                40,
+            )
+
+        self.assertEqual(leg("buy", 20)["quantity"], "2.496")
+        self.assertEqual(leg("sell", 1, 2)["quantity"], "0.875")
+        self.assertIsNone(leg("buy", 0.001))
+        with self.assertRaises(ValueError):
+            leg("sell", 2, 1)
+
+    def test_fills_at_separate_times(self):
+        self.stream.last = 0
+        state = dict(seed(), positions={KEY: {"SHORT": dict(size=1.0)}})
+        fills = [
+            (i, t, dict(position_side="SHORT", signed_quantity=-0.5, action=action))
+            for i, t, action in [(1, 10, "open"), (2, 11, "increase")]
+        ]
+        cb = self.stream.engine.select_hedge_tape_orders
+        cb.return_value = {}
+        self.assertEqual(notify_fills(self.stream, 20, state, fills, None), (2, {}))
+        self.assertEqual(
+            [c.args[1]["positions"][KEY]["SHORT"]["size"] for c in cb.call_args_list], [0.5, 1]
+        )
+        with self.assertRaises(ValueError):
+            notify_fills(self.stream, 20, state, fills, 1)
+        with self.assertRaises(ValueError):
+            notify_fills(self.stream, 10, state, fills, None)
+
+    def test_cancel_race(self):
+        self.worker.cancel_working = Mock()
+        st = dict(seed(), pending_orders={KEY: {"SHORT": {}}})
+        self.a.snapshot.side_effect = [(st, [], self.cash), (seed(), [(1, 2000, {})], self.cash)]
+        with self.assertRaises(ValueError):
+            self.worker(self.stream, 1000, 38)
+        self.worker.route.dispatch.assert_not_called()

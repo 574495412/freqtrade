@@ -1,0 +1,256 @@
+"""One owner of the two journals, processing only causally observed account events."""
+
+from decimal import Decimal as D, ROUND_DOWN
+import pandas as pd
+from .executor import SPOT_RESERVED, millis
+from .stream609 import KEY
+from .bridge609 import instructions
+from .supervise609 import recover_both
+from .state609 import spot_state
+from .margin import amount
+
+
+def notify_fills(stream, tick, state, events, cursor):
+    """Feed complete, ordered receipt batches before the clock. No future or duplicate events."""
+    if not events:
+        return cursor, {}
+    ids = [row[0] for row in events]
+    times = [row[1] for row in events]
+    if (
+        ids != sorted(set(ids))
+        or cursor is not None
+        and ids[0] <= cursor
+        or times != sorted(times)
+        or times[0] <= stream.last
+        or times[-1] > tick
+    ):
+        raise ValueError("out of order receipt")
+    # Rebuild the position at each exchange timestamp, not the eventual net position.
+    final = state["positions"].get(KEY, {})
+    signed = sum((1 if side == "LONG" else -1) * D(str(pos["size"])) for side, pos in final.items())
+    signed -= sum(D(str(f["signed_quantity"])) for _, _, f in events)
+    batch = []
+    result = {}
+    for i, (_, at, f) in enumerate(events):
+        delta = D(str(f["signed_quantity"]))
+        after = signed + delta
+        if (
+            signed * after < 0
+            or (signed or after) * (1 if f["position_side"] == "LONG" else -1) <= 0
+        ):
+            raise ValueError("invalid side")
+        signed = after
+        batch.append(f)
+        if i + 1 < len(events) and events[i + 1][1] == at:
+            continue
+        view = state
+        if i + 1 < len(events):
+            side = f["position_side"]
+            pos = dict(final.get(side, {}), size=float(abs(signed)))
+            view = dict(state, positions={KEY: {side: pos} if signed else {}})
+        result = stream.engine.select_hedge_tape_orders(
+            {}, view, pd.Timestamp(at, unit="ms"), batch
+        )
+        if result and i + 1 < len(events):
+            raise ValueError("intermediate order needs reconciliation")
+        batch = []
+    return ids[-1], result
+
+
+def spot_leg(event, held, owned, cash, ask):
+    """Cash-backed LONG leg only, scaled down to available spot inventory and cash."""
+    if event["position_side"] != "LONG":
+        return None
+    q = amount(event["quantity"])
+    if event["side"] == "buy":
+        px = max(amount(event["limit_price"]), amount(ask))
+        q = min(q, amount(cash) / (px * D("1.0015")))
+    elif event["side"] == "sell" and held > 0 and q <= held:
+        q = owned * q / held
+    else:
+        raise ValueError("not an owned long")
+    q = q.quantize(D(".001"), rounding=ROUND_DOWN)
+    if q <= 0 or q * amount(event["limit_price"]) < 5:
+        return None
+    return dict(event, quantity=str(q), entry_leverage=None)
+
+
+class Cycle:
+    def __init__(self, account, route, book, cutover, funding, stop, clock=millis):
+        self.account = account
+        self.future = account.futures
+        self.spot = account.spot
+        self.route = route
+        self.book = book
+        self.cutover = cutover
+        self.funding = funding
+        self.stop = stop
+        self.clock = clock
+        self.idle = None
+        self.failed = True
+        self.last = -1
+        self.db = self.future.book.db
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS decisions(t INTEGER PRIMARY KEY,status TEXT NOT NULL)"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS checkpoints(id INTEGER PRIMARY KEY CHECK(id=1),cursor INTEGER,stamp INTEGER)"
+        )
+
+    def recover(self):
+        return recover_both(self.future, self.spot, self.account.binding, self.clock)
+
+    def initialize(self, mark):
+        self.recover()
+        state, events, cash = self.account.snapshot(mark, self.funding())
+        if (
+            any(state["positions"].values())
+            or any(state["pending_orders"].values())
+            or cash["working"]
+            or cash["free_base"]
+            or not self.cutover()
+            or self.db.execute("SELECT 1 FROM decisions WHERE status!='complete'").fetchone()
+        ):
+            raise ValueError("flat and reconciled startup required")
+        if events:
+            self.account.cursor = events[-1][0]
+        self.last = self.db.execute("SELECT coalesce(max(t),-1) FROM decisions").fetchone()[0]
+        self.failed = False
+
+    def cancel_working(self):
+        keys = list(
+            self.db.execute("SELECT id FROM intents WHERE state IN ('NEW','PARTIALLY_FILLED')")
+        )
+        for (key,) in keys:
+            result, _ = self.future.cancel(key)
+            if not result.can_release_order:
+                raise ValueError("cancel not terminal")
+        for (key,) in self.spot.db.execute("SELECT id FROM spot WHERE terminal=0").fetchall():
+            if not self.spot.cancel(key):
+                raise ValueError("spot cancel pending")
+        self.recover()
+
+    def __call__(self, stream, tick, mark):
+        if (
+            self.failed
+            or tick <= self.last
+            or self.stop.is_set()
+            or not 0 <= self.clock() - tick < 5000
+        ):
+            raise ValueError("clock blocked")
+        self.failed = True
+        self.db.execute("INSERT INTO decisions VALUES(?,'started')", (tick,))
+        self.recover()
+        self.account.since = max(self.account.since, self.clock() - 23 * 3600000)
+        cached = self.idle is not None and 0 <= tick - self.idle[0] < 60000
+        if cached:
+            _, state, cash = self.idle
+            state = dict(state, previous_mark_closes={KEY: float(mark)})
+            events = []
+        else:
+            state, events, cash = self.account.snapshot(mark, self.funding())
+            if (
+                not events
+                and not cash["working"]
+                and not cash["free_base"]
+                and not any(state["positions"].values())
+                and not any(state["pending_orders"].values())
+            ):
+                self.idle = (tick, state, cash)
+            else:
+                self.idle = None
+        cursor, change = notify_fills(stream, tick, state, events, self.account.cursor)
+        if not change:
+            change = stream.decide(tick, state)
+        else:
+            stream.last = tick
+        self.account.cursor = cursor
+        if change:
+            self.idle = None
+            if cached:
+                fresh, new, cash = self.account.snapshot(mark, self.funding())
+                if (
+                    new
+                    or cash["working"]
+                    or cash["free_base"]
+                    or any(fresh["positions"].values())
+                    or any(fresh["pending_orders"].values())
+                    or fresh["available_cash"] < state["available_cash"]
+                    or fresh["equity"] < state["equity"]
+                ):
+                    raise ValueError("idle account changed")
+                state = fresh
+            self.replace(stream, tick, mark, state, cash, cursor, change)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES(1,?,?)", (cursor, tick))
+            self.db.execute("UPDATE decisions SET status='complete' WHERE t=?", (tick,))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        self.account.cursor = cursor
+        self.last = tick
+        self.failed = False
+
+    def replace(self, stream, tick, mark, state, cash, cursor, change):
+        if set(change) != {KEY} or len(change[KEY]) != 1:
+            raise ValueError("ambiguous change")
+        ((side, order),) = change[KEY].items()
+        if side not in ("LONG", "SHORT") or any(
+            k != side for k in state["pending_orders"].get(KEY, {})
+        ):
+            raise ValueError("wrong cancellation side")
+        held = self.future.position()
+        if state["pending_orders"].get(KEY) or cash["working"]:
+            old_spot = self.spot.balances()
+            self.cancel_working()
+            state, events, cash = self.account.snapshot(mark, self.funding())
+            if (
+                held != self.future.position()
+                or self.spot.balances() != old_spot
+                or cash["working"]
+                or any(state["pending_orders"].values())
+                or any(i > (cursor if cursor is not None else -1) for i, _, _ in events)
+            ):
+                raise ValueError("execution during cancellation")
+        if order is None:
+            return
+        if "primary" in order and order.get("resting_reduction") is None:
+            change = {KEY: {side: order["primary"]}}
+        plans = instructions(stream, state, change)
+        for event in plans:
+            if self.stop.wait(max(0, (event["active_after_ms"] - self.clock()) / 1000)):
+                raise ValueError("stopping")
+            if not event["active_after_ms"] <= self.clock() < event["expire_at_ms"]:
+                raise ValueError("missed execution window")
+            if event["entry_leverage"] is not None and self.cutover() is not True:
+                raise ValueError("cutover lost")
+            self.route.dispatch(event)
+            self.recover()
+            if side == "LONG":
+                # Never mirror an unfilled futures instruction.
+                delta = self.future.position() - held
+                if delta and (delta > 0) == (event["side"] == "buy"):
+                    self.mirror(dict(event, quantity=str(abs(delta))), held)
+
+    def mirror(self, event, held):
+        cash = spot_state(self.spot, self.account.since)
+        if cash["working"]:
+            raise ValueError("spot order pending")
+        bid, ask, at = self.book()
+        leg = spot_leg(event, held, cash["free_base"], cash["free_cash"], ask)
+        if leg is None:
+            print("SPOT_BELOW_MINIMUM", flush=True)
+            return
+        self.spot.submit(
+            leg,
+            bid=bid,
+            ask=ask,
+            free_cash=cash["free_cash"],
+            free_base=cash["free_base"],
+            available_budget=SPOT_RESERVED,
+            observed_ms=at,
+            cutover=self.cutover(),
+            feed_ok=not self.stop.is_set(),
+        )
