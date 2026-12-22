@@ -254,7 +254,7 @@ def run(n, initial=None, *, consumer=None, stop=None):
                     minutes.setdefault(m + 120000, Minute(m + 120000))
                     minutes.pop(m - 120000, None)
                     if n is None:
-                        cutoff = m - 7200000
+                        cutoff = m - 7260000
                         prices.data = {
                             k: v for k, v in prices.data.items() if v[0]["time"] >= cutoff
                         }
@@ -355,7 +355,7 @@ def run(n, initial=None, *, consumer=None, stop=None):
                         stocks[m],
                         pd.DataFrame(prints),
                         tick,
-                        max(stream.start, m - 7200000) if n is None else stream.start,
+                        max(stream.start, m - 7260000) if n is None else stream.start,
                         observed=received,
                         cache=cache,
                         wait_ms=4200,

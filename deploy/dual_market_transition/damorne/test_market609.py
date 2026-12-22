@@ -132,3 +132,21 @@ class MarketTest(TestCase):
             pd.testing.assert_frame_equal(a, b)
         for k, v in expected[0].items():
             pd.testing.assert_series_equal(prepared.features[0][k], v)
+
+    def test_quote_state_crosses_rolling_window(self):
+        from .market609 import mirrors
+        import pandas as pd
+
+        state = pd.DataFrame(dict(active=[True], day=[1], vwap=[1]), index=[0])
+        bids = pd.DataFrame(dict(t=[0, 10000, 20000, 30000, 40000], px=[100, 101, 101, 101, 101]))
+        tape = pd.DataFrame(dict(time=[21000], price=[99], qty=[2], isBuyerMaker=[True]))
+        mem = {}
+        mirrors(tape.iloc[:0], bids.iloc[:3], state, mem)
+        a, b = mirrors(tape, bids, state, mem)
+        self.assertEqual(b.values.tolist(), [[30000, 1]])
+        self.assertEqual(a.t.tolist(), [20000, 30000])
+        c, d = mirrors(tape, bids, state, mem)
+        pd.testing.assert_frame_equal(a, c)
+        pd.testing.assert_frame_equal(b, d)
+        with self.assertRaisesRegex(ValueError, "lost live quote"):
+            mirrors(tape, bids.iloc[-1:], state, mem)

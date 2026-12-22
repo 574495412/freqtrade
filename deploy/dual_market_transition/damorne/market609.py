@@ -525,8 +525,10 @@ def summarize(t, ids, prices, directions, period):
     )
 
 
-def mirrors(df, bids, st):
+def mirrors(df, bids, st, memory=None):
     """Causal reset/expiry clock of quote204, participation 1%, strict limit crossing."""
+    if memory is None:
+        memory = {}
     events = set()
     renew = []
     times = df.time.to_numpy()
@@ -538,8 +540,12 @@ def mirrors(df, bids, st):
         eligible = (df.isBuyerMaker.to_numpy() == buy) & (
             df.qty.astype(float).to_numpy() * 0.01 >= 0.01
         )
-        i = 0
-        prior = None
+        if not len(ticks):
+            continue
+        resume, prior = memory.get(side, (ticks[0], None))
+        if resume < ticks[0] and side in memory:
+            raise ValueError("lost live quote anchor")
+        i = ticks.searchsorted(resume)
         while i < len(ticks):
             a = ticks[i]
             c = prices[i]
@@ -550,7 +556,12 @@ def mirrors(df, bids, st):
             end = ticks[i + 1 + changes[0]] if reset else a + 7200000
             l, r = times.searchsorted([a + 1000, end + int(reset)])
             k = np.flatnonzero(eligible[l:r] & ((p[l:r] < c / 100) if buy else (p[l:r] > c / 100)))
+            # The final tick is still mutable, including a same-ms print on reset.
+            if (times[l + k[0]] if len(k) else end) >= ticks[-1]:
+                memory[side] = (a, prior)
+                break
             if not len(k) and not reset:
+                memory[side] = (end, "expire")
                 i = j
                 prior = "expire"
                 continue
@@ -562,9 +573,15 @@ def mirrors(df, bids, st):
                 if z.active and z.day == side and z.vwap == side:
                     renew.append((t, side))
             prior = "fill" if len(k) else "reset"
+            memory[side] = (t, prior)
             i = ticks.searchsorted(t)
-    return pd.DataFrame(dict(t=sorted(events & set(ticks)))), pd.DataFrame(
-        sorted(renew), columns=["t", "side"]
+    floor = st.index.min()
+    memory["events"] = {
+        t for t in memory.get("events", set()) | (events & set(ticks)) if t >= floor
+    }
+    memory["renew"] = {item for item in memory.get("renew", set()) | set(renew) if item[0] >= floor}
+    return pd.DataFrame(dict(t=sorted(memory["events"]))), pd.DataFrame(
+        sorted(memory["renew"]), columns=["t", "side"]
     )
 
 
@@ -606,7 +623,7 @@ def frames(future, cash, prints, at, start, *, observed=None, cache=None, wait_m
     if cache is None:
         cache = {}
     if cache.get("at") != identity:
-        cache.clear()
+        cache.pop("derived", None)
         cache["derived"] = _closed(future, cash, current)
         cache["at"] = identity
     base, board, flow, bounds, etf, sp, confirm, st, allowed = cache["derived"]
@@ -639,7 +656,7 @@ def frames(future, cash, prints, at, start, *, observed=None, cache=None, wait_m
         return pd.DataFrame(dict(t=ticks[ok], px=p[ix[ok]]))
 
     bids = snap(1000)
-    impulse, rearm = mirrors(df, bids, st)
+    impulse, rearm = mirrors(df, bids, st, cache.setdefault("quotes", {}))
     result = dict(
         **allowed,
         trial_market=trial,
