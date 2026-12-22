@@ -3,6 +3,10 @@
 from .executor import SYMBOL
 
 
+class BeforeSubmitExpiry(ValueError):
+    """The route has not entered Executor.submit or staged any order."""
+
+
 class Route:
     def __init__(self, executor, settings, wallet_scope, stable, observe):
         if (
@@ -20,7 +24,10 @@ class Route:
     def dispatch(self, event):
         if event.get("symbol") != "SOXL-USDT" or event.get("event_type") != "tape_order_submitted":
             raise ValueError("not SOXL")
-        if not event["active_after_ms"] <= self.executor.clock() < event["expire_at_ms"]:
+        now = self.executor.clock()
+        if now >= event["expire_at_ms"]:
+            raise BeforeSubmitExpiry(now)
+        if now < event["active_after_ms"]:
             raise ValueError("not active")
         entry = (event["position_side"], event["side"]) in (("LONG", "buy"), ("SHORT", "sell"))
         if entry:
@@ -46,6 +53,7 @@ class Route:
             entry and (not x.isolated or x.leverage != lev or not self.stable())
         ):
             raise ValueError("stale route")
-        if self.executor.clock() >= event["expire_at_ms"]:
-            raise ValueError("expired during account checks")
+        now = self.executor.clock()
+        if now >= event["expire_at_ms"]:
+            raise BeforeSubmitExpiry(now)
         return self.executor.submit(event, x, leo_free=free, remaining_budget=budget)

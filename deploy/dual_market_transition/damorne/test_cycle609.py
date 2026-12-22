@@ -117,6 +117,47 @@ class TestCycle(TestCase):
         w.route.dispatch.assert_called_once()
         self.s.venue.request.assert_not_called()
 
+    def test_expired_flat_entry_before_route(self):
+        w = self.worker
+        w.clock = Mock(side_effect=[2000, 2000, 11000, 11000])
+        w(self.stream, 1000, 38)
+        w.route.dispatch.assert_not_called()
+        self.assertEqual(
+            w.db.execute("SELECT * FROM skipped_entries").fetchall(),
+            [(1000, "SHORT", 11000, 11000)],
+        )
+        self.assertEqual(w.db.execute("SELECT * FROM decisions").fetchall(), [(1000, "complete")])
+        w.clock = lambda: 12000
+        w.initialize(38)
+        self.assertEqual(w.last, 1000)
+        with self.assertRaisesRegex(ValueError, "clock blocked"):
+            w(self.stream, 1000, 38)
+
+    def test_route_expiry_while_flat(self):
+        from .route609 import BeforeSubmitExpiry
+
+        w = self.worker
+        w.route.dispatch.side_effect = BeforeSubmitExpiry(11001)
+        w(self.stream, 1000, 38)
+        self.assertEqual(w.last, 1000)
+        self.assertFalse(w.failed)
+        self.assertFalse(w.db.execute("SELECT * FROM intents").fetchall())
+
+    def test_expired_reduction_still_blocks(self):
+        from .route609 import BeforeSubmitExpiry
+
+        w = self.worker
+        self.a.snapshot.return_value = (
+            dict(seed(), positions={KEY: {"SHORT": {"size": 40}}}),
+            [],
+            self.cash,
+        )
+        w.route.dispatch.side_effect = BeforeSubmitExpiry(11001)
+        with self.assertRaises(BeforeSubmitExpiry):
+            w(self.stream, 1000, 38)
+        self.assertTrue(w.failed)
+        self.assertFalse(w.db.execute("SELECT * FROM skipped_entries").fetchall())
+
     def test_uncertain_no_retry(self):
         w = self.worker
         w.route.dispatch.side_effect = TimeoutError()

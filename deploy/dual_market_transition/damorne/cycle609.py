@@ -8,6 +8,7 @@ from .bridge609 import instructions
 from .supervise609 import recover_both
 from .state609 import spot_state
 from .margin import amount
+from .route609 import BeforeSubmitExpiry
 from .resume609 import capture, load, restore
 
 
@@ -106,6 +107,9 @@ class Cycle:
 
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS native_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL,digest TEXT NOT NULL)"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS skipped_entries(t INTEGER PRIMARY KEY,side TEXT,expiry INTEGER,observed INTEGER)"
         )
         self.saved = None
         self.exit_only = False
@@ -380,12 +384,37 @@ class Cycle:
         for event in plans:
             if self.stop.wait(max(0, (event["active_after_ms"] - self.clock()) / 1000)):
                 raise ValueError("stopping")
-            if not event["active_after_ms"] <= self.clock() < event["expire_at_ms"]:
-                raise ValueError("missed execution window")
-            if event["entry_leverage"] is not None and self.cutover() is not True:
-                raise ValueError("cutover lost")
             before = self.db.execute("SELECT coalesce(max(rowid),0) FROM intents").fetchone()[0]
-            self.route.dispatch(event)
+            try:
+                now = self.clock()
+                if now >= event["expire_at_ms"]:
+                    raise BeforeSubmitExpiry(now)
+                if now < event["active_after_ms"]:
+                    raise ValueError("premature execution")
+                if event["entry_leverage"] is not None and self.cutover() is not True:
+                    raise ValueError("cutover lost")
+                self.route.dispatch(event)
+            except BeforeSubmitExpiry as exc:
+                if (
+                    held
+                    or self.exit_only
+                    or len(plans) != 1
+                    or event["entry_leverage"] is None
+                    or event["expire_at_ms"] <= event["active_after_ms"]
+                    or exc.args[0] < event["expire_at_ms"]
+                    or cash["working"]
+                    or cash["free_base"]
+                    or any(state["positions"].values())
+                    or any(state["pending_orders"].values())
+                    or self.db.execute("SELECT 1 FROM intents WHERE rowid>?", (before,)).fetchone()
+                ):
+                    raise
+                self.db.execute(
+                    "INSERT INTO skipped_entries VALUES(?,?,?,?)",
+                    (tick, side, event["expire_at_ms"], exc.args[0]),
+                )
+                print("SKIP_EXPIRED_ENTRY", tick, side, exc.args[0] - tick, flush=True)
+                return
             self.recover()
             if side == "LONG":
                 ((key,),) = self.db.execute(
