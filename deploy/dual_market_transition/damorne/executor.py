@@ -71,7 +71,9 @@ class Binance:
                 raise ValueError("unowned cancellation")
         return self._guarded(method, route, params, deadline)
 
-    def _guarded(self, method, route, params, deadline):
+    def _guarded(self, method, route, params, deadline, *, timed_read=False):
+        if timed_read and method != "GET":
+            raise ValueError("only reads may be timed")
         ticket = self.guard.acquire(
             20,
             max_wait=10
@@ -82,7 +84,9 @@ class Binance:
             self.guard.before_transport()
             if method == "POST" and (deadline is None or millis() >= deadline):
                 raise ValueError("expired after quota wait")
-            return self._send(method, route, params)
+            sent = time.monotonic()
+            result = self._send(method, route, params)
+            return (sent, result) if timed_read else result
         finally:
             self.guard.release(ticket)
 

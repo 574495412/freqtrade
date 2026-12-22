@@ -34,3 +34,11 @@ class ContinuityTest(TestCase):
         self.assertEqual(protected_floor(80, 60), D(60))
         with self.assertRaises(ValueError):
             protected_floor(200, 0)
+
+    def test_fresh_balance(self):
+        from .binding import fresh
+
+        self.assertTrue(fresh(0, 2, 2.99))
+        self.assertFalse(fresh(0, 2, 3))
+        self.assertFalse(fresh(0, 4.9, 5))
+        self.assertFalse(fresh(1, 0, 1))

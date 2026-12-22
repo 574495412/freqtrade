@@ -7,6 +7,10 @@ from .executor import SYMBOL, FUTURES_CAP
 from ..inspect_both import report
 
 
+def fresh(mode_at, balance_at, now):
+    return mode_at <= balance_at <= now and now - balance_at < 1 and now - mode_at < 5
+
+
 class Binding:
     def __init__(self, pid, settings):
         self.pid = pid
@@ -22,11 +26,14 @@ class Binding:
     def available(self):
         from src.trading.connectors.binance.usdm_margin_reservations import verified_available_usdt
 
-        start = monotonic()
-        cfg = self.settings._guarded("GET", "/fapi/v1/accountConfig", {}, None)
-        balances = self.settings._guarded("GET", "/fapi/v3/balance", {}, None)
+        mode_at, cfg = self.settings._guarded(
+            "GET", "/fapi/v1/accountConfig", {}, None, timed_read=True
+        )
+        start, balances = self.settings._guarded(
+            "GET", "/fapi/v3/balance", {}, None, timed_read=True
+        )
         value = verified_available_usdt(cfg, balances, self.scope, "mainnet")
-        if monotonic() - start >= 1:
+        if not fresh(mode_at, start, monotonic()):
             raise ValueError("stale wallet")
         return value
 
