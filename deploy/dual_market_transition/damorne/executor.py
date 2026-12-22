@@ -17,6 +17,8 @@ TRADES = "/fapi/v1/userTrades"
 HOST = "https://fapi.binance.com"
 BUDGET = D("200")
 SPOT_RESERVED = D("100")
+BUFFER = D("1")
+FUTURES_CAP = BUDGET - SPOT_RESERVED - BUFFER
 
 
 def millis():
@@ -134,7 +136,7 @@ class Executor:
             snapshot,
             account_time_ms=now,
             available=min(D(str(snapshot.available)), D(str(leo_free)), D(str(remaining_budget))),
-            equity=min(D(str(snapshot.equity)), BUDGET - SPOT_RESERVED),
+            equity=min(D(str(snapshot.equity)), FUTURES_CAP),
             fee_rate=max(D("0.0008"), D(str(snapshot.fee_rate))),
             feed_ok=snapshot.feed_ok is True,
             isolated=snapshot.isolated is True,

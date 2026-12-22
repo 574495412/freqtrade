@@ -23,6 +23,10 @@ def identity(pid, *, require_clear=True):
     if not path.is_relative_to("/opt/freqtrade/user_data/deployment") or not path.is_file():
         raise ValueError("ledger outside runtime")
     scope = field("ACCOUNT_SCOPE")
+    from .executor import FUTURES_CAP
+
+    if D(field("LEO_WORKER__RESERVE_FOR_INCUMBENT_USDT")) != FUTURES_CAP:
+        raise ValueError("incumbent allocation mismatch")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         if db.execute("SELECT account_scope,environment FROM wallet_identity").fetchall() != [
             (scope, "mainnet")

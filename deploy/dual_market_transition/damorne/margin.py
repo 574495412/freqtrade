@@ -1,7 +1,7 @@
 """Reserve only the released incumbent SOXL slot in Leo's existing wallet ledger."""
 
 from decimal import Decimal as D
-from .executor import SYMBOL, BUDGET, SPOT_RESERVED
+from .executor import SYMBOL, FUTURES_CAP
 
 
 def amount(x):
@@ -30,11 +30,22 @@ class SharedSlot:
         )
 
         scope, path = identity(pid, require_clear=False)
+
+        def released():
+            from ..inspect_both import report
+
+            before = report("futures")
+            if before["pid"] != pid or before["open_trades"] or before["open_orders"]:
+                return False
+            if identity(pid, require_clear=False) != (scope, path):
+                return False
+            return cutover() is True
+
         return cls(
             UsdMSharedMarginReservations(path, scope, "mainnet"),
             available,
             leo_floor,
-            cutover,
+            released,
             UsdMMarginReconciliation,
         )
 
@@ -54,7 +65,7 @@ class SharedSlot:
         opening_loss = max(D(0), (px - mark) if q["side"] == "BUY" else (mark - px)) * qty
         need = opening_loss + qty * max(mark, px) * (1 / D(x.leverage) + 2 * amount(x.fee_rate))
         cap = (
-            min(BUDGET - SPOT_RESERVED, amount(x.equity))
+            min(FUTURES_CAP, amount(x.equity))
             - amount(x.initial_margin)
             - amount(x.reserved_open_margin)
         )

@@ -50,3 +50,12 @@ class SlotTest(unittest.TestCase):
         self.l.reserve.return_value = False
         with self.assertRaises(ValueError):
             self.s.acquire(self.q, self.x, 100)
+
+    def test_reserve_and_fee_headroom(self):
+        from .executor import SPOT_RESERVED, FUTURES_CAP, BUFFER, BUDGET
+
+        self.assertEqual((SPOT_RESERVED, FUTURES_CAP, BUFFER, BUDGET), (100, 99, 1, 200))
+        self.x.initial_margin = D("94")
+        with self.assertRaises(ValueError):
+            self.s.acquire(self.q, self.x, 200)
+        self.l.reserve.assert_not_called()
