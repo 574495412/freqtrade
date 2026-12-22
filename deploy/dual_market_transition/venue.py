@@ -1,7 +1,7 @@
 """Run from the active checkout with its own quota guard. No order or balance values exported."""
 
 from pathlib import Path
-import json, os, sys, tempfile
+import os, sys, tempfile
 
 if __package__:
     from .inspect_both import report, MARKETS
