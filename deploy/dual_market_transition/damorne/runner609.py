@@ -93,3 +93,30 @@ def run_account(folder, stop, *, authorized=False):
                         worker.recover()
                     else:
                         stop.wait(0.25)
+
+
+def main(args):
+    import os
+    import signal
+    from pathlib import Path
+    from .executor import BUDGET, SPOT_RESERVED, FUTURES_CAP, BUFFER
+
+    if args != ["--live-200"] or (BUDGET, SPOT_RESERVED, FUTURES_CAP, BUFFER) != (200, 100, 99, 1):
+        raise PermissionError("live scope not selected")
+    folder = Path("/var/lib/damorne609")
+    if Path.cwd() != Path("/opt/freqtrade") or os.environ.get("STATE_DIRECTORY") != str(folder):
+        raise PermissionError("wrong runtime")
+    stop = threading.Event()
+
+    def halt(*_):
+        stop.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, halt)
+    run_account(folder, stop, authorized=True)
+
+
+if __name__ == "__main__":
+    import sys
+
+    main(sys.argv[1:])

@@ -28,6 +28,10 @@ def millis():
 def request_weight(method, route, params):
     """USD-M signed reads only. Retain the existing conservative write/spot budget."""
     if method == "GET":
+        if route == ORDER and params.get("symbol") == SYMBOL:
+            return 1
+        if route == "/api/v3/openOrders":
+            return 6 if params.get("symbol") == "SOXLBUSDT" else 80
         if route == "/fapi/v1/income":
             return 30
         if route in {"/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders"}:

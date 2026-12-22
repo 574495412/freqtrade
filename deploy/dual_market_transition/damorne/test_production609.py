@@ -61,3 +61,26 @@ class TestProduction(TestCase):
             f.venue.request.return_value = rows
             with self.assertRaises(ValueError):
                 funding()
+
+    @patch("requests.get")
+    def test_guarded_quotes(self, get):
+        from .production609 import quote, PAIR
+
+        guard = Mock()
+        get.return_value.status_code = 200
+        for url, symbol, weight in [
+            ("https://api.binance.com/api/v3/ticker/bookTicker", PAIR, 2),
+            ("https://fapi.binance.com/fapi/v1/premiumIndex", SYMBOL, 1),
+        ]:
+            quote(url, symbol, guard)
+            guard.acquire.assert_called_with(weight, max_wait=2)
+        get.return_value.status_code = 429
+        with self.assertRaises(ValueError):
+            quote(url, symbol, guard)
+        self.assertEqual(guard.release.call_count, 3)
+        self.assertEqual(guard.response.call_count, 3)
+        with self.assertRaises(KeyError):
+            quote(url, "HYPEUSDT", guard)
+        self.assertEqual(request_weight("GET", "/api/v3/openOrders", dict(symbol=PAIR)), 6)
+        self.assertEqual(request_weight("GET", "/api/v3/openOrders", {}), 80)
+        self.assertEqual(request_weight("GET", "/fapi/v1/order", dict(symbol=SYMBOL)), 1)

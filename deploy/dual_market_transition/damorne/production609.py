@@ -13,7 +13,7 @@ from .executor import Executor, FUTURES_CAP, SYMBOL, millis
 from .feedback import connect, report, scoped
 from .journal import Snapshot
 from .margin import amount, SharedSlot
-from .market609 import get
+from .quota609 import public
 from .route609 import Route
 from .spot import SpotExecutor, PAIR
 from .state609 import native_state
@@ -54,16 +54,31 @@ def retired(pids):
     return True
 
 
+def quote(url, symbol, guard):
+    import requests
+
+    weight = {
+        ("https://api.binance.com/api/v3/ticker/bookTicker", PAIR): 2,
+        ("https://fapi.binance.com/fapi/v1/premiumIndex", SYMBOL): 1,
+    }[(url, symbol)]
+    with public.slot(urgent=True):
+        ticket = guard.acquire(weight, max_wait=2)
+        try:
+            guard.before_transport()
+            sent = millis()
+            r = requests.get(url, params={"symbol": symbol}, timeout=2, allow_redirects=False)
+            guard.response(r.status_code, r.headers, r.text)
+            if r.status_code != 200:
+                raise ValueError("quote rejected")
+            return sent, r.json()
+        finally:
+            guard.release(ticket)
+
+
 def spot_book():
-    sent = millis()
-    r = get(
-        "https://api.binance.com/api/v3/ticker/bookTicker",
-        params=dict(symbol=PAIR),
-        timeout=2,
-        allow_redirects=False,
-    )
-    r.raise_for_status()
-    b = r.json()
+    from freqtrade.request_guard_http import configured_guard
+
+    sent, b = quote("https://api.binance.com/api/v3/ticker/bookTicker", PAIR, configured_guard())
     bid, ask = amount(b["bidPrice"]), amount(b["askPrice"])
     if b["symbol"] != PAIR or not 0 < bid <= ask or not 0 <= millis() - sent < 1000:
         raise ValueError("stale spot quote")
@@ -166,14 +181,9 @@ def observe(account, funding, cutover):
         mark = amount(item["markPrice"])
     else:
         used = D(0)
-        r = get(
-            "https://fapi.binance.com/fapi/v1/premiumIndex",
-            params=dict(symbol=SYMBOL),
-            timeout=2,
-            allow_redirects=False,
-        )
-        r.raise_for_status()
-        item = r.json()
+        sent, item = quote("https://fapi.binance.com/fapi/v1/premiumIndex", SYMBOL, ex.venue.guard)
+        if not 0 <= millis() - sent < 1000:
+            raise ValueError("delayed mark response")
         if item["symbol"] != SYMBOL or not 0 <= millis() - item["time"] < 3000:
             raise ValueError("stale mark")
         mark = amount(item["markPrice"])
@@ -268,6 +278,24 @@ def session(folder, stop, *, authorized=False):
                     or not cutover()
                 ):
                     raise ValueError("initial account not clear")
+                from types import SimpleNamespace
+
+                future.slot = SimpleNamespace(leo_floor=lambda: floor)
+                started = millis()
+                x, available, room = observe(account, funding, cutover)
+                checked = millis()
+                spot_book()
+                if (
+                    x.position
+                    or x.open_ids
+                    or not x.nfi_cutover_confirmed
+                    or min(available, room) <= 0
+                    or fv.writes
+                    or sv.writes
+                    or settings.writes
+                ):
+                    raise ValueError("read-only dispatch rehearsal")
+                print("OBSERVE_MS", checked - started, "BOOK_MS", millis() - checked, flush=True)
                 yield None
                 return
             future.slot = SharedSlot.from_worker(

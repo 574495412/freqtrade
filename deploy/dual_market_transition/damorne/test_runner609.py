@@ -69,3 +69,12 @@ class TestRunner(TestCase):
         with self.assertRaises(FeedLost):
             serve(w, Event(), Mock(side_effect=TimeoutError), parent=Event())
         w.shutdown.assert_called_once_with(reconnecting=True)
+
+    @patch(__package__ + ".runner609.run_account")
+    def test_launcher_scope(self, run):
+        from .runner609 import main
+
+        for args in ([], ["--live"], ["--live-200", "extra"], ["--live-200"]):
+            with self.assertRaises(PermissionError):
+                main(args)
+        run.assert_not_called()
