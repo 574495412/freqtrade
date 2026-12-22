@@ -70,7 +70,12 @@ class Binance:
         return self._guarded(method, route, params, deadline)
 
     def _guarded(self, method, route, params, deadline):
-        ticket = self.guard.acquire(20, max_wait=10 if method == "GET" else 1)
+        ticket = self.guard.acquire(
+            20,
+            max_wait=10
+            if method == "GET"
+            else (4 if route in ("/fapi/v1/marginType", "/fapi/v1/leverage") else 1),
+        )
         try:
             self.guard.before_transport()
             if method == "POST" and (deadline is None or millis() >= deadline):
