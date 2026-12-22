@@ -92,6 +92,7 @@ class Cycle:
         self.stop = stop
         self.clock = clock
         self.idle = None
+        self.refresh_slot = None
         self.failed = True
         self.last = -1
         self.long_order = None
@@ -163,6 +164,35 @@ class Cycle:
             self.exit_only = True
         self.idle = None if active else (self.clock(), state, cash)
         self.failed = False
+
+    def refresh_flat(self, baseline):
+        """Owner thread only. Shift flat GETs away from the minute close."""
+        if self.failed or self.stop.is_set() or not self.idle or self.long_order or self.exit_only:
+            return
+        now = self.clock()
+        slot = now // 10000 * 10000
+        phase = slot % 60000
+        if phase not in (10000, 40000) or now - slot >= 3500 or self.refresh_slot == slot:
+            return
+        # During warmup there is no decision. Thereafter yield to the native
+        # ten-second decision and release the reader before making any GET.
+        if self.last != baseline and self.last != slot:
+            return
+        self.refresh_slot = slot
+        stamp, state, _ = self.idle
+        self.account.since = max(self.account.since, now - 23 * 3600000)
+        self.idle = None
+        if phase == 10000:
+            cash = self.account.cash_snapshot(force=True)
+        else:
+            stamp = now
+            state, events, cash = self.account.snapshot(1, self.funding())
+            if events or any(state["positions"].values()) or any(state["pending_orders"].values()):
+                raise ValueError("unexpected futures activity while flat")
+        if cash["working"] or cash["free_base"]:
+            raise ValueError("unexpected spot activity while flat")
+        self.idle = stamp, state, cash
+        print("FLAT_REFRESH", phase, self.clock() - now, flush=True)
 
     def shutdown(self, *, reconnecting=False):
         """Cancel only this strategy's opening orders. Keep protective exits."""

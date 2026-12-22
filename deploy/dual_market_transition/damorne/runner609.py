@@ -17,6 +17,7 @@ def serve(worker, stop, feed=run, *, parent=None):
     # Consumer owns the native stream until acknowledgement, even during shutdown.
     mailbox = Queue(maxsize=1)
     failures = []
+    baseline = worker.last
 
     def publish(stream, tick, mark):
         ack = threading.Event()
@@ -48,6 +49,8 @@ def serve(worker, stop, feed=run, *, parent=None):
             try:
                 stream, tick, mark, ack = mailbox.get(timeout=wait)
             except Empty:
+                if not stop.is_set() and not any(t is not None for t in times):
+                    worker.refresh_flat(baseline)
                 continue
             try:
                 if not stop.is_set():

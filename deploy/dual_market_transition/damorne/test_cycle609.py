@@ -59,6 +59,53 @@ class TestCycle(TestCase):
         with self.assertRaisesRegex(ValueError, "clock blocked"):
             w(self.stream, 1000, 38)
 
+    def test_stagger_flat_reads_across_first_close(self):
+        w = self.worker
+        self.a.cash_snapshot = Mock(return_value=self.cash)
+        self.a.snapshot.reset_mock()
+        for at in [10250, 11000, 40250, 41000]:
+            w.clock = lambda: at
+            w.refresh_flat(-1)
+        self.a.cash_snapshot.assert_called_once_with(force=True)
+        self.a.snapshot.assert_called_once()
+        w.clock = lambda: 63300
+        self.stream.asof = 60000
+        self.stream.engine.hedge_tape_decision_clocks.return_value = [60000]
+        self.stream.engine.select_hedge_tape_clock_orders.return_value = {}
+        w(self.stream, 60000, 38)
+        self.a.snapshot.assert_called_once()
+        w.clock = lambda: 70250
+        w.refresh_flat(-1)
+        self.a.cash_snapshot.assert_called_once()
+        w.last = 70000
+        w.refresh_flat(-1)
+        self.assertEqual(self.a.cash_snapshot.call_count, 2)
+        self.assertEqual(w.idle[0], 40250)
+        w.route.dispatch.assert_not_called()
+
+    def test_cached_entry_still_rechecks_account(self):
+        w = self.worker
+        w.idle = (500, seed(), self.cash)
+        self.a.snapshot.reset_mock()
+        self.a.snapshot.return_value = seed(), [], dict(self.cash, working=True)
+        with self.assertRaisesRegex(ValueError, "idle account changed"):
+            w(self.stream, 1000, 38)
+        self.a.snapshot.assert_called_once()
+        w.route.dispatch.assert_not_called()
+
+    def test_refresh_never_hides_exposure(self):
+        w = self.worker
+        w.clock = lambda: 40001
+        w.exit_only = True
+        self.a.snapshot.reset_mock()
+        w.refresh_flat(-1)
+        self.a.snapshot.assert_not_called()
+        w.exit_only = False
+        self.a.snapshot.return_value = seed(), [(1, 39999, {})], self.cash
+        with self.assertRaisesRegex(ValueError, "unexpected futures"):
+            w.refresh_flat(-1)
+        self.assertIsNone(w.idle)
+
     def test_route_and_dedupe(self):
         w = self.worker
         w(self.stream, 1000, 38)
