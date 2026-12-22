@@ -16,6 +16,38 @@ def main():
     from dual_market_transition.damorne.executor import Binance, SYMBOL
     from dual_market_transition.inspect_both import report
 
+    from dual_market_transition.damorne.spot import Spot, PAIR
+
+    if "spot" in sys.argv[1:]:
+        before = report("spot")
+        base = owner.STATE / "spot"
+        path = base / "credentials.json"
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            raise PermissionError()
+        with requests.Session() as session:
+            session.trust_env = False
+            session.proxies.update(owner.account_proxies(owner.read(base / "config.json")))
+            client = Spot(session, owner.read(path)["exchange"], guard=configured_guard())
+            account = client.request("GET", "/api/v3/account", {"omitZeroBalances": "true"})
+            from decimal import Decimal
+
+            owned = any(
+                b["asset"] == "SOXLB" and (Decimal(b["free"]) + Decimal(b["locked"])) > 0
+                for b in account["balances"]
+            )
+            print("SOXLB existing", owned, "spot canTrade", account["canTrade"], flush=True)
+            orders = client.request("GET", "/api/v3/openOrders", dict(symbol=PAIR))
+            if not isinstance(orders, list) or any(r["symbol"] != PAIR for r in orders):
+                raise ValueError("scope")
+            print(
+                "SOXLB working",
+                len(orders),
+                "worker inventory stable",
+                before == report("spot"),
+                "writes",
+                client.writes,
+            )
+        return
     before = report("futures")
     base = owner.STATE / "futures"
     path = base / "credentials.json"

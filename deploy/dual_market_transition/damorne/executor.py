@@ -26,6 +26,8 @@ def millis():
 class Binance:
     """Dedicated session with the Freqtrade shared request budget. No global cancel, wallet transfer or settings endpoints."""
 
+    host = HOST
+
     def __init__(self, session, credentials, *, guard, writes=False):
         if guard is None:
             raise ValueError("missing shared budget")
@@ -65,7 +67,10 @@ class Binance:
                 "origClientOrderId"
             ].startswith("dm686-"):
                 raise ValueError("unowned cancellation")
-        ticket = self.guard.acquire(20, max_wait=1)
+        return self._guarded(method, route, params, deadline)
+
+    def _guarded(self, method, route, params, deadline):
+        ticket = self.guard.acquire(20, max_wait=10 if method == "GET" else 1)
         try:
             self.guard.before_transport()
             if method == "POST" and (deadline is None or millis() >= deadline):
@@ -80,7 +85,7 @@ class Binance:
         try:
             r = self.session.request(
                 method,
-                HOST + route + "?" + query + "&signature=" + sig,
+                self.host + route + "?" + query + "&signature=" + sig,
                 headers={"X-MBX-APIKEY": self.key},
                 allow_redirects=False,
                 timeout=4,

@@ -1,6 +1,6 @@
 # SOXL order adapter
 
-This is a library, with a GET-only deployment probe. Importing the library starts no worker. It never changes margin type, leverage or account mode. There is no BTC or HYPE route. Leave existing NFI and Leo processes in place during inventory.
+This is a library, with a GET-only deployment probe. Importing the library starts no worker. It never changes margin type, leverage or account mode. There is no BTC or HYPE route. The spot adapter is confined to SOXLBUSDT. Leave existing NFI and Leo processes in place during inventory.
 
 The order mapping and pre-dispatch checks come from the local Vibe-Trading SOXL recover689 work, the receipt ledger from bridge699 and the reconciliation rules from the local Binance usdm_order_recovery module. The deployment copy uses relative imports and omits the SDK demo reader. No research inputs or credentials are distributed.
 
@@ -13,3 +13,5 @@ Run from a clean staging checkout using Python 3.11 or later.
     python3 -B -m unittest deploy.dual_market_transition.damorne.test_orders deploy.dual_market_transition.damorne.test_executor
 
 Run the absolute path to probe.py with the active Freqtrade interpreter from /opt/freqtrade. It only reads instrument configuration, risk rows, working orders and worker identity.
+
+SOXLBUSDT spot support uses its own API host, ledger, order IDs and account probe (pass spot to probe.py). Map LONG events only, subject to native price limits and the actual spot book. Never borrow or sell unrelated inventory. Use an independent cash allocation and reserve base fees. Only one unresolved order is allowed. An unexpected fee asset or missing execution blocks new instructions. This adapter does not establish strategy profitability or activate either worker.
