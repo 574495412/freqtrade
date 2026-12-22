@@ -98,6 +98,31 @@ class MarketTest(TestCase):
         self.assertEqual(calls[:2], [3500, 7000])
         self.assertEqual(calls[-1], 115200)
 
+    def test_burst_budget_and_recovery(self):
+        from .observer import PageBudget, check_page
+
+        b = PageBudget()
+        self.assertTrue(b.admit(0, 500))
+        self.assertFalse(b.admit(499, 750))
+        self.assertFalse(b.admit(500, 200))
+        self.assertTrue(b.admit(500, 550))
+        self.assertTrue(b.admit(1000, 550))
+        self.assertTrue(b.admit(1500, 550))
+        self.assertFalse(b.admit(2000, 550))
+        check_page([{"id": i} for i in range(551, 1551)], 1001)
+        for page in ([], [{"id": 1101}], [{"id": 1001}, {"id": 1003}]):
+            with self.assertRaises(ValueError):
+                check_page(page, 1001)
+
+    def test_rolling_limit_including_minute_transition(self):
+        from .observer import PageBudget
+
+        b = PageBudget()
+        times = [t for t in range(59000, 239000, 40) if b.admit(t, 1000)]
+        self.assertGreaterEqual(len(times), 145)
+        self.assertTrue(all(t - p >= 60000 for t, p in zip(times[50:], times)))
+        self.assertTrue(all(t - p >= 500 for t, p in zip(times[1:], times)))
+
     def test_burst_overlap(self):
         from .observer import need_page
 

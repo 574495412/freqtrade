@@ -94,6 +94,46 @@ def need_page(first, clock, last_time, last_id, high_id):
     return boundary >= first + 60000 and last_time < boundary and clock >= boundary + 150
 
 
+class PageBudget:
+    """Share the previous 50 reads/min across bursts without raising the cap."""
+
+    def __init__(self):
+        from collections import deque
+
+        self.starts = deque()
+        self.credit = 3_600
+
+    def admit(self, at, backlog):
+        while self.starts and self.starts[0] <= at - 60_000:
+            self.starts.popleft()
+        if len(self.starts) >= 50:
+            return False
+        if self.starts:
+            elapsed = at - self.starts[-1]
+            if elapsed < (500 if backlog >= 450 else 1200):
+                return False
+            credit = min(3_600, self.credit + elapsed)
+            if credit < 1200:
+                return False
+            self.credit = credit
+        self.credit -= 1200
+        self.starts.append(at)
+        return True
+
+
+PAGE_BUDGET = PageBudget()
+
+
+def check_page(rows, expected):
+    if not rows or len(rows) > 1000:
+        raise ValueError("invalid page size")
+    if expected and rows[0]["id"] > expected:
+        print("ID_GAP", rows[0]["id"] - expected, flush=True)
+        raise ValueError("raw trade gap")
+    if any(row["id"] != rows[0]["id"] + i for i, row in enumerate(rows)):
+        raise ValueError("discontinuous page")
+
+
 def recover_closes(minute, lock, done):
     # Only a subsequent real bar proves closure. Retry publication lag once,
     # never a transport failure, conflicting close, or exchange rejection.
@@ -221,12 +261,15 @@ def run(n, initial=None, *, consumer=None, stop=None):
         if done.wait(max(0, (first - 1500 - now()) / 1000)):
             return
         last_time, last_id = 0, None
+        budget = PAGE_BUDGET
         with requests.Session() as s:
             while not done.is_set():
                 t = now()
                 with lock:
                     base = last_id if last_id is not None else (first_id or 1) - 1
                     due = need_page(first, t, last_time, base, high_id)
+                    if due and guard is not None:
+                        due = budget.admit(t, high_id - base)
                 if not due:
                     done.wait(0.04)
                     continue
@@ -236,21 +279,25 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 at = now()
                 r.raise_for_status()
                 weight = int(r.headers["x-mbx-used-weight-1m"])
-                pause = wait_seconds(t, at, int(r.headers["x-mbx-used-weight-1m"]))
+                pause = wait_seconds(t, at, weight)
+                if guard is not None:
+                    pause = 0.085  # Recheck WS high-water mark. PageBudget gates each GET.
                 rows = r.json()
-                last_time, last_id = rows[-1]["time"], rows[-1]["id"]
+
                 hold = quota_wait(at, weight, guard)
                 if hold:
                     print("QUOTA_HOLD", at, weight, hold, flush=True)
                     pause = max(pause, hold)
                 with lock:
-                    if prices.data and rows[0]["id"] > max(prices.data) + 1:
-                        print("ID_GAP", rows[0]["id"] - max(prices.data) - 1)
+                    # Never spend additional quota on a known irrecoverable gap.
+                    check_page(rows, last_id + 1 if last_id is not None else first_id)
+                    if last_id is None or rows[-1]["id"] >= last_id:
+                        last_time, last_id = rows[-1]["time"], rows[-1]["id"]
                     prices.add(dict(send=t, received=at, data=rows, status=200), at)
                 if t // 10000 != at // 10000 or not hasattr(pull, "prev") or t - pull.prev > 9000:
                     print("QUOTA", at, weight, len(prices.data), flush=True)
                     pull.prev = t
-                done.wait(max(pause, 1.2 - (now() - t) / 1000) if guard is not None else pause)
+                done.wait(pause)
 
     def fetch_cash():
         for m in windows():
