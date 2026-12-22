@@ -8,6 +8,7 @@ from .bridge609 import instructions
 from .supervise609 import recover_both
 from .state609 import spot_state
 from .margin import amount
+from .resume609 import capture, load, restore
 
 
 def notify_fills(stream, tick, state, events, cursor):
@@ -98,27 +99,68 @@ class Cycle:
             "CREATE TABLE IF NOT EXISTS checkpoints(id INTEGER PRIMARY KEY CHECK(id=1),cursor INTEGER,stamp INTEGER)"
         )
 
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS native_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL,digest TEXT NOT NULL)"
+        )
+        self.saved = None
+        self.exit_only = False
+
     def recover(self):
         return recover_both(self.future, self.spot, self.account.binding, self.clock)
 
     def initialize(self, mark):
-        self.recover()
-        state, events, cash = self.account.snapshot(mark, self.funding())
+        self.failed = True
         if (
-            any(state["positions"].values())
+            not self.cutover()
+            or self.db.execute("SELECT 1 FROM decisions WHERE status!='complete'").fetchone()
+        ):
+            raise ValueError("unresolved decision or cutover")
+        self.last = self.db.execute("SELECT coalesce(max(t),-1) FROM decisions").fetchone()[0]
+        checkpoint = self.db.execute("SELECT cursor,stamp FROM checkpoints WHERE id=1").fetchone()
+        native = self.db.execute(
+            "SELECT payload,digest FROM native_checkpoint WHERE id=1"
+        ).fetchone()
+        if self.last >= 0:
+            if not checkpoint or checkpoint[1] != self.last or not native:
+                raise ValueError("missing native state")
+            self.account.cursor = checkpoint[0]
+            self.saved = load(native, self.last, self.account.cursor)
+            self.long_order = self.saved[2]
+        elif checkpoint or native:
+            raise ValueError("orphan checkpoint")
+        self.recover()
+        if (
+            self.saved
+            and self.db.execute(
+                "SELECT 1 FROM intents WHERE state IN ('NEW','PARTIALLY_FILLED')"
+            ).fetchone()
+        ):
+            self.shutdown(reconnecting=True)
+        state, events, cash = self.account.snapshot(mark, self.funding())
+        sides = set(state["positions"].get(KEY, {}))
+        active = bool(
+            sides
             or any(state["pending_orders"].values())
             or cash["working"]
             or cash["free_base"]
-            or not self.cutover()
-            or self.db.execute("SELECT 1 FROM decisions WHERE status!='complete'").fetchone()
-        ):
-            raise ValueError("flat and reconciled startup required")
-        if events:
-            self.account.cursor = events[-1][0]
-        self.last = self.db.execute("SELECT coalesce(max(t),-1) FROM decisions").fetchone()[0]
+            or events
+        )
+        if active:
+            if (
+                not self.saved
+                or not sides <= self.saved[0].keys()
+                or any(at <= self.last for _, at, _ in events)
+            ):
+                raise ValueError("unowned or stale exposure")
+            if sides:
+                mode, lev = self.account.binding.settings.config()
+                if mode != "ISOLATED" or len(sides) != 1 or lev != self.saved[0][next(iter(sides))]:
+                    raise ValueError("position leverage mismatch")
+            self.exit_only = True
+        self.idle = None
         self.failed = False
 
-    def shutdown(self):
+    def shutdown(self, *, reconnecting=False):
         """Cancel only this strategy's opening orders. Keep protective exits."""
         import json
         from .spot import PAIR
@@ -158,7 +200,7 @@ class Cycle:
         self.recover()
         if errors:
             raise RuntimeError("opening order shutdown incomplete") from errors[0]
-        if self.future.position() or self.spot.balances()[0]:
+        if not reconnecting and (self.future.position() or self.spot.balances()[0]):
             raise RuntimeError("exposure remains after shutdown")
 
     def cancel_working(self):
@@ -183,7 +225,9 @@ class Cycle:
         ):
             raise ValueError("clock blocked")
         self.failed = True
-        self.db.execute("INSERT INTO decisions VALUES(?,'started')", (tick,))
+        if self.saved is not None:
+            restore(stream, self.saved, self.last)
+            self.saved = None
         self.recover()
         self.account.since = max(self.account.since, self.clock() - 23 * 3600000)
         cached = self.idle is not None and 0 <= tick - self.idle[0] < 60000
@@ -214,6 +258,16 @@ class Cycle:
             )
         ):
             raise ValueError("unmatched spot inventory")
+        if (
+            self.exit_only
+            and not events
+            and not any(state["positions"].values())
+            and not any(state["pending_orders"].values())
+            and not cash["working"]
+            and not cash["free_base"]
+        ):
+            self.exit_only = False
+        self.db.execute("INSERT INTO decisions VALUES(?,'started')", (tick,))
         cursor, change = notify_fills(stream, tick, state, events, self.account.cursor)
         if not change:
             change = stream.decide(tick, state)
@@ -238,8 +292,10 @@ class Cycle:
             self.replace(stream, tick, mark, state, cash, cursor, change)
         elif self.long_order is not None and not cash["working"]:
             self.follow_long()
+        snapshot = capture(stream.engine, self.long_order, tick, cursor)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            self.db.execute("INSERT OR REPLACE INTO native_checkpoint VALUES(1,?,?)", snapshot)
             self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES(1,?,?)", (cursor, tick))
             self.db.execute("UPDATE decisions SET status='complete' WHERE t=?", (tick,))
             self.db.commit()
@@ -259,6 +315,15 @@ class Cycle:
         ):
             raise ValueError("wrong cancellation side")
         held = self.future.position()
+        if self.exit_only and order is not None:
+            primary = order.get("primary", order)
+            if (
+                not held
+                or (held > 0) != (side == "LONG")
+                or amount(primary["target_quantity"]) >= abs(held)
+            ):
+                print("RECOVERY_NO_INCREASE", flush=True)
+                return
         if state["pending_orders"].get(KEY) or cash["working"]:
             old_spot = self.spot.balances()
             self.cancel_working()
@@ -316,6 +381,8 @@ class Cycle:
             self.long_order = None
             if total != seen:
                 print("SPOT_EXPIRED_DELTA", flush=True)
+            return
+        if self.exit_only and buy:
             return
         if total > seen:
             leg = dict(

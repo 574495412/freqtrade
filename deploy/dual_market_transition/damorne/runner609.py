@@ -8,7 +8,11 @@ from .production609 import session
 from .supervise609 import deadlines
 
 
-def serve(worker, stop, feed=run):
+class FeedLost(RuntimeError):
+    pass
+
+
+def serve(worker, stop, feed=run, *, parent=None):
     # Consumer owns the native stream until acknowledgement, even during shutdown.
     mailbox = Queue(maxsize=1)
     failures = []
@@ -32,6 +36,8 @@ def serve(worker, stop, feed=run):
     reader.start()
     try:
         while not stop.is_set():
+            if parent is not None and parent.is_set():
+                break
             times = [t for t in deadlines(worker.future, worker.spot) if t is not None]
             now = millis()
             if times and min(times) <= now:
@@ -51,17 +57,39 @@ def serve(worker, stop, feed=run):
     finally:
         stop.set()
         try:
-            worker.shutdown()
+            if parent is not None and not parent.is_set() and failures:
+                worker.shutdown(reconnecting=True)
+            else:
+                worker.shutdown()
         finally:
             reader.join(timeout=10)
         if reader.is_alive():
             raise RuntimeError("feed shutdown not confirmed")
     if failures:
-        raise RuntimeError("feed stopped") from failures[0]
+        raise FeedLost("feed stopped") from failures[0]
 
 
 def run_account(folder, stop, *, authorized=False):
     if authorized is not True:
         raise PermissionError("no order authorization")
-    with session(folder, stop, authorized=True) as worker:
-        serve(worker, stop)
+    failures = 0
+    while not stop.is_set():
+        current = threading.Event()
+        with session(folder, current, authorized=True) as worker:
+            baseline = worker.last
+            try:
+                serve(worker, current, parent=stop)
+                return
+            except FeedLost as exc:
+                failures = 1 if worker.last > baseline else min(5, failures + 1)
+                print("RECONNECT", failures, type(exc.__cause__).__name__, flush=True)
+                # Keep the account lock and service expiry during reconnect backoff.
+                import time
+
+                end = time.monotonic() + min(120, 5 * 2**failures)
+                while not stop.is_set() and time.monotonic() < end:
+                    due = [t for t in deadlines(worker.future, worker.spot) if t is not None]
+                    if due and min(due) <= millis():
+                        worker.recover()
+                    else:
+                        stop.wait(0.25)

@@ -45,3 +45,27 @@ class TestRunner(TestCase):
             serve(w, Event(), Mock(side_effect=TimeoutError()))
         w.assert_not_called()
         w.shutdown.assert_called_once()
+
+    def test_reconnect_after_reader_failure(self):
+        from .runner609 import FeedLost
+
+        stop = Event()
+        w = Mock(last=10)
+        with (
+            patch(__package__ + ".runner609.session") as session,
+            patch(__package__ + ".runner609.serve", side_effect=[FeedLost(), None]) as run,
+            patch("time.monotonic", side_effect=[10, 25]),
+        ):
+            session.return_value.__enter__.return_value = w
+            run_account(".", stop, authorized=True)
+            self.assertEqual(run.call_count, 2)
+            self.assertIsNot(run.call_args_list[0].args[1], run.call_args_list[1].args[1])
+
+    @patch(__package__ + ".runner609.deadlines", return_value=(None, None))
+    def test_disconnect_with_exposure(self, _):
+        from .runner609 import FeedLost
+
+        w = Mock()
+        with self.assertRaises(FeedLost):
+            serve(w, Event(), Mock(side_effect=TimeoutError), parent=Event())
+        w.shutdown.assert_called_once_with(reconnecting=True)

@@ -27,6 +27,9 @@ class TestCycle(TestCase):
         self.stream = Stream(1000)
         self.stream.asof = 1000
         self.stream.engine = Mock()
+        from types import SimpleNamespace
+
+        self.stream.engine.books = {s: SimpleNamespace() for s in ("LONG", "SHORT")}
         self.stream.engine.limits = {"SHORT": 20}
         self.stream.engine.hedge_tape_decision_clocks.return_value = [1000]
         self.order = dict(
@@ -190,3 +193,25 @@ class TestCycle(TestCase):
         with self.assertRaisesRegex(ValueError, "unmatched spot"):
             self.worker(self.stream, 1000, 38)
         self.worker.route.dispatch.assert_not_called()
+
+    def test_restart_owns_short_and_refuses_add(self):
+        w = self.worker
+        w(self.stream, 1000, 38)
+        self.a.binding.settings.config.return_value = ("ISOLATED", 20)
+        st = dict(seed(), positions={KEY: {"SHORT": dict(size=1)}})
+        self.a.snapshot.return_value = st, [], self.cash
+        self.f.position = Mock(return_value=D(-1))
+        w.initialize(38)
+        self.assertTrue(w.exit_only)
+        self.assertEqual(w.saved[0], {"SHORT": 20})
+        w.replace(self.stream, 2000, 38, st, self.cash, None, {KEY: {"SHORT": self.order}})
+        w.route.dispatch.assert_called_once()
+        self.a.binding.settings.config.return_value = ("ISOLATED", 12)
+        with self.assertRaisesRegex(ValueError, "leverage"):
+            w.initialize(38)
+
+    def test_restart_corrupt(self):
+        self.worker(self.stream, 1000, 38)
+        self.f.book.db.execute("UPDATE native_checkpoint SET payload='{}'")
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            self.worker.initialize(38)

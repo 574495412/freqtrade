@@ -7,7 +7,7 @@ from .native609 import SignalEngine, KEY, FRAMES
 # Only derived market data is refreshed. Never replace pending execution state or leverage.
 FIELDS = {
     "SHORT": "daily_low minute_low last_trade_close minutes market confirm spreads prices depth events vol width observed allowed",
-    "LONG": "prices on width snap up day_width starts bearish pulses ranges seed long_seed",
+    "LONG": "prices on width snap up down returns day_width starts bearish pulses ranges seed long_seed",
 }
 
 
