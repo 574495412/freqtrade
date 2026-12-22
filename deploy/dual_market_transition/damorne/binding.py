@@ -24,6 +24,15 @@ class Binding:
         )
 
     def available(self):
+        # Only a completed, verified but stale GET pair can be sampled again.
+        # Never repeat an order, failed transport or uncertain response.
+        for attempt in range(2):
+            value = self.sample()
+            if value is not None:
+                return value
+        raise ValueError("stale wallet")
+
+    def sample(self):
         from src.trading.connectors.binance.usdm_margin_reservations import verified_available_usdt
 
         mode_at, cfg = self.settings._guarded(
@@ -34,7 +43,7 @@ class Binding:
         )
         value = verified_available_usdt(cfg, balances, self.scope, "mainnet")
         if not fresh(mode_at, start, monotonic()):
-            raise ValueError("stale wallet")
+            return None
         return value
 
     def visible(self, position, at):

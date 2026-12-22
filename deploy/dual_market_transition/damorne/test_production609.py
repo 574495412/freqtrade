@@ -84,3 +84,17 @@ class TestProduction(TestCase):
         self.assertEqual(request_weight("GET", "/api/v3/openOrders", dict(symbol=PAIR)), 6)
         self.assertEqual(request_weight("GET", "/api/v3/openOrders", {}), 80)
         self.assertEqual(request_weight("GET", "/fapi/v1/order", dict(symbol=SYMBOL)), 1)
+
+    def test_resample_only_verified_stale_balance(self):
+        from .binding import Binding
+
+        b = object.__new__(Binding)
+        b.sample = Mock(side_effect=[None, D(0)])
+        self.assertEqual(b.available(), 0)
+        b.sample = Mock(side_effect=[None, None])
+        with self.assertRaisesRegex(ValueError, "stale"):
+            b.available()
+        b.sample = Mock(side_effect=TimeoutError())
+        with self.assertRaises(TimeoutError):
+            b.available()
+        b.sample.assert_called_once()
