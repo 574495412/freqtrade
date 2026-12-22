@@ -104,3 +104,12 @@ class MarketTest(TestCase):
         self.assertTrue(need_page(0, 65200, 64999, 90, 91))
         self.assertFalse(need_page(0, 65200, 65000, 90, 91))
         self.assertTrue(need_page(0, 65200, 65000, 90, 590))
+
+    def test_pause_until_reset(self):
+        from .observer import quota_wait
+        from types import SimpleNamespace
+
+        g = SimpleNamespace(weight_rate=15)
+        self.assertEqual(quota_wait(89000, 669, g), 0)
+        self.assertEqual(quota_wait(89000, 670, g), 31.15)
+        self.assertEqual(quota_wait(119900, 675, g), 0.25)

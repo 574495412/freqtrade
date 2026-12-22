@@ -109,3 +109,37 @@ class TestCycle(TestCase):
         with self.assertRaises(ValueError):
             self.worker(self.stream, 1000, 38)
         self.worker.route.dispatch.assert_not_called()
+
+    def test_shutdown_entry_only(self):
+        import json
+
+        for key, flag in [("open", "false"), ("exit", "true")]:
+            q = dict(
+                side="BUY" if key == "open" else "SELL",
+                symbol="SOXLUSDT",
+                newClientOrderId=key,
+                reduceOnly=flag,
+                timeInForce="GTC",
+            )
+            self.f.book.db.execute(
+                "INSERT INTO intents VALUES(?,?,10000,'NEW',1)", (key, json.dumps(q))
+            )
+        for side in ("BUY", "SELL"):
+            q = dict(symbol="SOXLBUSDT", newClientOrderId=side, side=side)
+            self.s.db.execute(
+                "INSERT INTO spot VALUES(?,?,10000,0,NULL,'[]')", (side, json.dumps(q))
+            )
+        self.f.cancel = Mock(return_value=(Mock(can_release_order=True), []))
+        self.s.cancel = Mock(return_value=True)
+        self.worker.shutdown()
+        self.f.cancel.assert_called_once_with("open")
+        self.s.cancel.assert_called_once_with("BUY")
+        self.f.cancel.side_effect = TimeoutError()
+        with self.assertRaises(RuntimeError):
+            self.worker.shutdown()
+        self.assertEqual(self.s.cancel.call_count, 2)
+
+    def test_shutdown_exposure(self):
+        self.f.position = Mock(return_value=1)
+        with self.assertRaisesRegex(RuntimeError, "exposure"):
+            self.worker.shutdown()

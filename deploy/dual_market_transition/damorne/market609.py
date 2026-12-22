@@ -133,7 +133,11 @@ def future(end):
                 r = s.get(
                     "https://fapi.binance.com/fapi/v1/klines",
                     params=dict(
-                        symbol=sym + "USDT", interval="1m", startTime=t, endTime=end - 1, limit=1000
+                        symbol=sym + "USDT",
+                        interval="1m",
+                        startTime=t,
+                        endTime=end - 1,
+                        limit=min(1000, (end - t) // 60000),
                     ),
                     timeout=8,
                 )

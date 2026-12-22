@@ -117,6 +117,49 @@ class Cycle:
         self.last = self.db.execute("SELECT coalesce(max(t),-1) FROM decisions").fetchone()[0]
         self.failed = False
 
+    def shutdown(self):
+        """Cancel only this strategy's opening orders. Keep protective exits."""
+        import json
+        from .spot import PAIR
+
+        self.failed = True
+        errors = []
+        if not self.account.binding.stable():
+            raise ValueError("lost recovery scope")
+        for (key,) in self.db.execute(
+            "SELECT id FROM intents WHERE state IN ('NEW','PARTIALLY_FILLED','uncertain')"
+        ).fetchall():
+            try:
+                q = self.future.book._intent(key)[0]
+                if q["reduceOnly"] == "false":
+                    result, _ = self.future.cancel(key)
+                    if not result.can_release_order:
+                        raise ValueError("opening order unresolved")
+                elif q["reduceOnly"] != "true":
+                    raise ValueError("unknown reduction flag")
+            except Exception as e:
+                errors.append(e)
+        for key, intent in self.spot.db.execute(
+            "SELECT id,intent FROM spot WHERE terminal=0"
+        ).fetchall():
+            try:
+                q = json.loads(intent)
+                if (
+                    q["symbol"] != PAIR
+                    or q["newClientOrderId"] != key
+                    or q["side"] not in ("BUY", "SELL")
+                ):
+                    raise ValueError("invalid spot intent")
+                if q["side"] == "BUY" and not self.spot.cancel(key):
+                    raise ValueError("opening order unresolved")
+            except Exception as e:
+                errors.append(e)
+        self.recover()
+        if errors:
+            raise RuntimeError("opening order shutdown incomplete") from errors[0]
+        if self.future.position() or self.spot.balances()[0]:
+            raise RuntimeError("exposure remains after shutdown")
+
     def cancel_working(self):
         keys = list(
             self.db.execute("SELECT id FROM intents WHERE state IN ('NEW','PARTIALLY_FILLED')")

@@ -19,7 +19,7 @@ class TestRunner(TestCase):
 
         serve(w, Event(), feed)
         self.assertEqual([c.args[1] for c in w.call_args_list], [10, 20, 30])
-        w.recover.assert_called_once()
+        w.shutdown.assert_called_once()
 
     @patch(
         __package__ + ".runner609.deadlines", side_effect=[(1, None), (None, None), (None, None)]
@@ -33,7 +33,8 @@ class TestRunner(TestCase):
 
         with self.assertRaises(ValueError):
             serve(w, Event(), feed)
-        self.assertEqual(w.recover.call_count, 2)
+        w.recover.assert_called_once()
+        w.shutdown.assert_called_once()
 
     def test_broken_feed(self):
         w = Mock()
@@ -43,4 +44,4 @@ class TestRunner(TestCase):
         ):
             serve(w, Event(), Mock(side_effect=TimeoutError()))
         w.assert_not_called()
-        w.recover.assert_called_once()
+        w.shutdown.assert_called_once()

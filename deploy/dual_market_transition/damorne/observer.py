@@ -60,6 +60,14 @@ def read_page(s, guard, done):
     raise ValueError("no public tape budget")
 
 
+def quota_wait(at, weight, guard):
+    if guard is None or weight + 5 < guard.weight_rate * 60 * 0.75:
+        return 0
+    # Preserve the admitted page and stop polling until the exchange minute resets.
+    # Prints.ready still requires every ID, volume and a post-boundary observation.
+    return (60150 - at % 60000) / 1000
+
+
 def need_page(first, clock, last_time, last_id, high_id):
     # Every 5 s decision needs a real trade on/after the boundary.
     # Fetch early only if the next 1000-trade page risks losing overlap.
@@ -161,8 +169,10 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 pause = wait_seconds(t, at, int(r.headers["x-mbx-used-weight-1m"]))
                 rows = r.json()
                 last_time, last_id = rows[-1]["time"], rows[-1]["id"]
-                if guard is not None and weight >= guard.weight_rate * 60 * 0.75:
-                    raise ValueError("leave shared headroom")
+                hold = quota_wait(at, weight, guard)
+                if hold:
+                    print("QUOTA_HOLD", at, weight, hold, flush=True)
+                    pause = max(pause, hold)
                 with lock:
                     if prices.data and rows[0]["id"] > max(prices.data) + 1:
                         print("ID_GAP", rows[0]["id"] - max(prices.data) - 1)

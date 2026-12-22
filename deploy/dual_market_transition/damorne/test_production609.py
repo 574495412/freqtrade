@@ -38,6 +38,8 @@ class TestProduction(TestCase):
         self.assertEqual(funding(), 0)
         f.venue.request.assert_not_called()
         db.execute("INSERT INTO intents VALUES ('x','{}',9000,'FILLED',1000)")
+        db.execute("UPDATE intents SET observed=5000")
+        self.assertEqual(db.execute("SELECT t FROM funding_origin").fetchone(), (1000,))
         record = dict(
             symbol=SYMBOL,
             asset="USDT",

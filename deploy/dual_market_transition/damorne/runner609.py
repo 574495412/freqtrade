@@ -51,7 +51,7 @@ def serve(worker, stop, feed=run):
     finally:
         stop.set()
         try:
-            worker.recover()
+            worker.shutdown()
         finally:
             reader.join(timeout=10)
         if reader.is_alive():

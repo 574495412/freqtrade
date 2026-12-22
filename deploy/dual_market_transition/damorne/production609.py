@@ -77,6 +77,14 @@ class Funding:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS funding(id INTEGER PRIMARY KEY,t INTEGER,receipt TEXT)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS funding_origin(id INTEGER PRIMARY KEY CHECK(id=1), t INTEGER NOT NULL)"
+        )
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS record_origin AFTER INSERT ON intents
+            BEGIN INSERT OR IGNORE INTO funding_origin VALUES(1, NEW.observed); END""")
+        self.db.execute(
+            "INSERT OR IGNORE INTO funding_origin SELECT 1,min(observed) FROM intents HAVING count(*)>0"
+        )
         self.checked = None
 
     def __call__(self):
@@ -84,7 +92,7 @@ class Funding:
 
         now = millis()
         if self.checked is None or now // 60000 != self.checked // 60000:
-            first = self.db.execute("SELECT min(observed) FROM intents").fetchone()[0]
+            first = self.db.execute("SELECT min(t) FROM funding_origin").fetchone()[0]
             if first is not None:
                 start = max(first, (self.checked or first) - 3600000)
                 if now - start >= 7 * 86400000:
