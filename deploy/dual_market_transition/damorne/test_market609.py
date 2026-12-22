@@ -34,3 +34,20 @@ class MarketTest(TestCase):
         for symbol in ("SOXLBUSDT", "SOXSBUSDT"):
             self.assertEqual(urls[symbol], "https://api.binance.com/api/v3/klines")
         self.assertEqual(urls["AMDUSDT"], "https://fapi.binance.com/fapi/v1/klines")
+
+    def test_pretransport_cooldown(self):
+        from .observer import read_page
+
+        class Cooldown(Exception):
+            pass
+
+        s, guard, done = Mock(), Mock(), Mock()
+        done.is_set.return_value = False
+        done.wait.return_value = False
+        guard.cooldown_error = Cooldown
+        guard.acquire.side_effect = [Cooldown(), 1]
+        s.get.return_value.status_code = 200
+        self.assertIs(read_page(s, guard, done), s.get.return_value)
+        self.assertEqual(guard.acquire.call_count, 2)
+        s.get.assert_called_once()
+        guard.release.assert_called_once_with(1)

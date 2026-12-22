@@ -38,6 +38,22 @@ def tape(s, guard):
             guard.release(ticket)
 
 
+def read_page(s, guard, done):
+    # Only retry quota admission. No retry on an exchange error or an uncertain response.
+    if guard is None:
+        return tape(s, None)
+    for attempt in range(3):
+        if done.is_set():
+            return None
+        try:
+            return tape(s, guard)
+        except guard.cooldown_error:
+            print("DEFERRED", attempt + 1, flush=True)
+            if done.wait(1 + attempt):
+                return None
+    raise ValueError("no public tape budget")
+
+
 def run(n):
     if not 1 <= n <= 10:
         raise ValueError("observer duration")
@@ -94,7 +110,9 @@ def run(n):
         with requests.Session() as s:
             while not done.is_set():
                 t = now()
-                r = tape(s, guard)
+                r = read_page(s, guard, done)
+                if r is None:
+                    return
                 at = now()
                 r.raise_for_status()
                 weight = int(r.headers["x-mbx-used-weight-1m"])
