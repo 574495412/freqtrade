@@ -97,3 +97,36 @@ class Stream:
             expire_at_ms=self.last + order["ttl_ms"],
             entry_leverage=self.engine.limits[side] if delta > 0 else None,
         )
+
+    def split_exit(self, order, state, decision_id):
+        """Translate the frozen two-price SHORT exit after all prior cancels settle."""
+        from .oneway_orders import grid
+
+        if set(order) != {"primary", "resting_reduction"} or type(decision_id) is not int:
+            raise ValueError("invalid exit group")
+        for name in ("pending_orders", "pending_reductions"):
+            if state[name].get(KEY, {}).get("SHORT"):
+                raise ValueError("cancel and reconcile before replanning")
+        a, b = order["primary"], order["resting_reduction"]
+        held = grid(state["positions"][KEY]["SHORT"]["size"])
+        if b is None:
+            raise ValueError("requires post-cancel decision")
+        left = grid(b["reduce_quantity"])
+        if (
+            not left < held
+            or grid(a["target_quantity"]) != left
+            or a["execution"] != "passive"
+            or grid(a["limit_price"]) < grid(b["limit_price"])
+            or a["delay_ms"] != b["delay_ms"]
+            or a["ttl_ms"] != b["ttl_ms"]
+            or not 0 <= a["delay_ms"] < a["ttl_ms"]
+        ):
+            raise ValueError("inconsistent split")
+        primary = self.instruction("SHORT", a, state, f"{decision_id}/primary")
+        resting = dict(
+            primary,
+            quantity=str(left),
+            limit_price=b["limit_price"],
+            tape_order_id=f"{decision_id}/resting",
+        )
+        return primary, resting
