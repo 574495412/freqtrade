@@ -36,7 +36,7 @@ class Journal:
             (id TEXT PRIMARY KEY, decision TEXT NOT NULL, expiry INTEGER NOT NULL,
             state TEXT NOT NULL, observed INTEGER NOT NULL)""")
 
-    def stage(self, event, snapshot, now):
+    def stage(self, event, snapshot, now, *, reserve=None):
         x = snapshot
         if x.symbol != "SOXLUSDT" or not x.one_way or not x.reconciled or x.account_time_ms != now:
             raise ValueError("unconfirmed account")
@@ -90,6 +90,8 @@ class Journal:
                 "INSERT INTO intents VALUES (?,?,?,?,?)",
                 (key, json.dumps(params, sort_keys=True), order.cancel_ms, "uncertain", now),
             )
+            if reserve is not None and not order.reducing:
+                reserve(params)
             self.db.commit()
         except Exception:
             self.db.rollback()

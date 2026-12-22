@@ -104,7 +104,8 @@ class Binance:
 
 
 class Executor:
-    def __init__(self, venue, path, clock=millis):
+    def __init__(self, venue, path, clock=millis, *, slot=None):
+        self.slot = slot
         self.venue = venue
         self.clock = clock
         self.journal = Journal(path, "damorne-soxl")
@@ -139,7 +140,18 @@ class Executor:
             isolated=snapshot.isolated is True,
             nfi_cutover_confirmed=snapshot.nfi_cutover_confirmed is True,
         )
-        order = self.journal.stage(event, x, now)
+
+        def reserve(q):
+            if (
+                event.get("entry_leverage") != x.leverage
+                or type(event.get("entry_leverage")) != int
+            ):
+                raise ValueError("incorrect native leverage")
+            if self.slot is None:
+                raise ValueError("missing shared margin slot")
+            self.slot.acquire(q, x, remaining_budget)
+
+        order = self.journal.stage(event, x, now, reserve=reserve)
         q = order.params
         key = q["newClientOrderId"]
         # A lost response leaves a committed uncertain row. Never resend.

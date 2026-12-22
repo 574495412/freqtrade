@@ -9,7 +9,7 @@ import sqlite3
 from .executor import Binance, SYMBOL, millis
 
 
-def identity(pid):
+def identity(pid, *, require_clear=True):
     # Read only the configured shared ledger and its identity from the actual running worker.
     prefix = b"FREQTRADE__EXCHANGE__SHARED_USDM_MARGIN__"
     env = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
@@ -31,7 +31,7 @@ def identity(pid):
         pending = db.execute(
             "SELECT count(*) FROM margin_reservations WHERE released=0 AND symbol=?", (SYMBOL,)
         ).fetchone()[0]
-        if pending:
+        if pending and require_clear:
             raise ValueError("SOXL reservation pending")
     return scope, path
 

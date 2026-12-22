@@ -28,11 +28,12 @@ class TestExecution(unittest.TestCase):
             active_after_ms=1000,
             expire_at_ms=5000,
             tape_order_id=5,
+            entry_leverage=10,
             execution="passive",
         )
 
     def open(self):
-        self.a = Executor(self.venue, self.path, lambda: self.now)
+        self.a = Executor(self.venue, self.path, lambda: self.now, slot=Mock())
         self.addCleanup(self.a.book.db.close)
 
     def send(self, **kw):

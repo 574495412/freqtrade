@@ -15,3 +15,11 @@ Run from a clean staging checkout using Python 3.11 or later.
 Run the absolute path to probe.py with the active Freqtrade interpreter from /opt/freqtrade. It only reads instrument configuration, risk rows, working orders and worker identity.
 
 SOXLBUSDT spot support uses its own API host, ledger, order IDs and account probe (pass spot to probe.py). Map LONG events only, subject to native price limits and the actual spot book. Never borrow or sell unrelated inventory. Use an independent cash allocation and reserve base fees. Only one unresolved order is allowed. An unexpected fee asset or missing execution blocks new instructions. This adapter does not establish strategy profitability or activate either worker.
+
+## Original 609 signal integration
+
+native609.py carries the frozen riskexit609/session_low.py.txt rules (source SHA256 9d15baf6826a2ba6894a9cc98ec5e13f31ded6b200bd034fee73a30827a1d52b). Only the ten feature inputs and research window bounds are externalized. stream609.py retains the mutable books between callbacks. Its inputs come from the Vibe-Trading feature process. The production feed and position manager are not launched by the test command. This version does not apply the later leverage haircut.
+
+The settings command is separate from order dispatch. It permits only flat SOXL isolation or a flat SOXL leverage adjustment. It never changes HYPE or account-wide position mode. Route checks native leverage again before submission. The shared slot reuses the incumbent participant of the existing wallet ledger only after incumbent retirement. The wallet reader must return a fresh signed balance for the same alias. The protected Leo floor is external and mandatory. Only the owned terminal order with complete fills and confirmed wallet state can release a claim. A crash after wallet reservation may leave a blocked slot and requires reconciliation. Never clear claims on a timer.
+
+check.sh runs the adapter tests. runtime.py reads the running workers and ledger identity. Neither starts trading. Feature continuity, live cutover, allocation, signal scheduling and grouped reduction supervision must be verified before routing an order.
