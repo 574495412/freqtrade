@@ -9,7 +9,18 @@ from decimal import Decimal as D
 import pandas as pd
 from websockets.sync.client import connect
 from .stream609 import Stream, KEY
-from .market609 import SYMS, Minute, Prints, frames, cash, future, now, wait_seconds, get
+from .market609 import (
+    PreparedCash,
+    SYMS,
+    Minute,
+    Prints,
+    frames,
+    cash,
+    future,
+    now,
+    wait_seconds,
+    get,
+)
 
 URL = (
     "wss://fstream.binance.com/market/stream?streams="
@@ -186,7 +197,7 @@ def run(n, initial=None, *, consumer=None, stop=None):
         for m in windows():
             if done.wait(max(0, (m + 15000 - now()) / 1000)):
                 return
-            stocks[m] = cash(m)
+            stocks[m] = PreparedCash(cash(m), m + 60000)
 
     def recover(m):
         if done.wait(max(0, (m + 61200 - now()) / 1000)):
@@ -349,7 +360,17 @@ def run(n, initial=None, *, consumer=None, stop=None):
                         cache=cache,
                         wait_ms=4200,
                     )
+                    derived_at = now()
                     stream.ingest(bars, f, tick)
+                    if tick % 60000 == 0 or now() - tick >= 1000:
+                        print(
+                            "LATENCY_MS",
+                            tick,
+                            received - tick,
+                            derived_at - received,
+                            now() - derived_at,
+                            flush=True,
+                        )
                     if tick not in stream.engine.hedge_tape_decision_clocks(
                         pd.Timestamp(tick, unit="ms").floor("min")
                     ):

@@ -113,3 +113,22 @@ class MarketTest(TestCase):
         self.assertEqual(quota_wait(89000, 669, g), 0)
         self.assertEqual(quota_wait(89000, 670, g), 31.15)
         self.assertEqual(quota_wait(119900, 675, g), 0.25)
+
+    def test_reference_warmup(self):
+        from .market609 import PreparedCash, reference_features, cash
+        import pandas as pd
+
+        end = 1797941460000
+        with patch(__package__ + ".market609.get") as get:
+            r = get.return_value
+            r.headers = {"x-mbx-used-weight-1m": "50"}
+            r.json.return_value = [
+                [i, 1, 1, 1, 1, 1, i + 59999, 1] for i in range(end - 400 * 60000, end, 60000)
+            ]
+            rows = cash(end)
+            prepared = PreparedCash(rows, end + 60000)
+        expected = reference_features(rows, end + 60000)
+        for a, b in zip(prepared.features[1:], expected[1:]):
+            pd.testing.assert_frame_equal(a, b)
+        for k, v in expected[0].items():
+            pd.testing.assert_series_equal(prepared.features[0][k], v)

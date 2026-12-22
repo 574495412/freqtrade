@@ -36,6 +36,10 @@ def now():
     return time.time_ns() // 1000000
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
 def calendar(name):
     if name != "XNYS":
         raise ValueError(name)
@@ -688,6 +692,33 @@ def _closed(future, cash, current):
     )
     flow = pd.DataFrame(market_fields(base))
     flow.index = flow.index.as_unit("ms").asi8 + 61000
+    if isinstance(cash, PreparedCash):
+        if cash.current != current:
+            raise ValueError("wrong reference minute")
+        ret, bounds, etf, sp = cash.features
+    else:
+        ret, bounds, etf, sp = reference_features(cash, current)
+    confirm = create(board, base, sp, ret)
+    st = state(base)
+    allowed = {
+        name: (st.active & st.channel.eq(side) & st.vwap.eq(side) & st.day.eq(side)).to_frame(
+            "allowed"
+        )
+        for side, name in [(-1, "bearish"), (1, "bullish")]
+    }
+    return base, board, flow, bounds, etf, sp, confirm, st, allowed
+
+
+class PreparedCash(dict):
+    """Precompute only independently observed reference bars before the futures close."""
+
+    def __init__(self, rows, current):
+        super().__init__(rows)
+        self.current = current
+        self.features = reference_features(self, current)
+
+
+def reference_features(cash, current):
     ret = {}
     for sym in (*WEIGHTS, "SOXL", "SOXS"):
         if sym == "MPWR" and sym not in cash:
@@ -728,15 +759,7 @@ def _closed(future, cash, current):
         (ret["SOXL"] - ret["SOXS"]).reindex(pd.to_datetime(z0.sent, unit="ms", utc=True)).to_numpy()
     )
     sp = z0.dropna().rename(columns={"sent": "t"})[["t", "spread"]]
-    confirm = create(board, base, sp, ret)
-    st = state(base)
-    allowed = {
-        name: (st.active & st.channel.eq(side) & st.vwap.eq(side) & st.day.eq(side)).to_frame(
-            "allowed"
-        )
-        for side, name in [(-1, "bearish"), (1, "bullish")]
-    }
-    return base, board, flow, bounds, etf, sp, confirm, st, allowed
+    return ret, bounds, etf, sp
 
 
 class Minute:
