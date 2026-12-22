@@ -25,3 +25,9 @@ The settings command is separate from order dispatch. It permits only flat SOXL 
 check.sh runs the adapter tests. runtime.py reads the running workers and ledger identity. Neither starts trading. Feature continuity, live cutover, allocation, signal scheduling and grouped reduction supervision must be verified before routing an order.
 
 The 200 USDT pilot budget reserves 100 for spot and caps futures margin including opening risk at 99, matching the observed incumbent slot. Keep 1 unallocated. Reductions are not risk increases. The existing Leo incumbent reservation is not itself a guarantee of funds for all future HYPE orders. A fresh positive Leo floor, no NFI open risk, explicit retirement and confirmation of unchanged worker identity are required for new SOXL exposure. No changes to Leo configuration or scheduling.
+
+## Binance-only observation
+
+market609.py projects the Vibe feature functions with Binance SOXLB and SOXSB spot bars for the ETF pair and nine USDT perpetual reference legs. MPWR is unknown and contributes both bounds at its original weight. The exchange calendar was exported from exchange_calendars for 2025–2028. Refresh before expiry. No Longbridge access is required. This input change invalidates automatic transfer of the historical return or replication evidence.
+
+observer.py is a finite GET-only diagnostic using a hypothetical flat 99 USDT account. It halts on a signal and never submits it. An incomplete clock fails the run. Signed receipts are checked separately with feedback.py. binding.py reads the existing Leo wallet through the running worker's Vibe module and checks timing after quota admission. A successful balance read does not allocate the protected floor. continuity.py requires the historical market data entitlement and charges 200 weight per page. Never infer a missing print from an aggregated order.

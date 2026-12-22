@@ -1,0 +1,300 @@
+"""Read-only Binance reference projection. No trading transport attached."""
+
+import threading, sys, json
+from pathlib import Path
+import requests
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal as D
+import pandas as pd
+from websockets.sync.client import connect
+from .stream609 import Stream, KEY
+from .market609 import SYMS, Minute, Prints, frames, cash, future, now, wait_seconds, get
+
+URL = (
+    "wss://fstream.binance.com/market/stream?streams="
+    + "/".join(s.lower() + "usdt@kline_1m" for s in SYMS)
+    + "/soxlusdt@markPrice@1s"
+)
+
+
+def tape(s, guard):
+    ticket = guard.acquire(5, max_wait=0.3) if guard is not None else None
+    try:
+        if guard is not None:
+            guard.before_transport()
+        r = s.get(
+            "https://fapi.binance.com/fapi/v1/trades",
+            params=dict(symbol="SOXLUSDT", limit=1000),
+            timeout=4,
+            allow_redirects=False,
+        )
+        if guard is not None:
+            guard.response(r.status_code, r.headers, r.text)
+        if r.status_code != 200:
+            raise ValueError("trade feed unavailable")
+        return r
+    finally:
+        if guard is not None:
+            guard.release(ticket)
+
+
+def run(n):
+    if not 1 <= n <= 10:
+        raise ValueError("observer duration")
+    first = (now() // 60000 + 1) * 60000
+    if first - now() < 6000:
+        first += 60000
+    minutes = {m: Minute(m) for m in range(first, first + (n + 1) * 60000, 60000)}
+    prices = Prints()
+    missed = []
+    lock = threading.Lock()
+    done = threading.Event()
+
+    def push():
+        with connect(URL, open_timeout=6, close_timeout=1) as ws:
+            while not done.is_set():
+                msg = json.loads(ws.recv(timeout=5))
+                ts = now()
+                data = msg["data"]
+                m = data["k"]["t"] if "k" in data else data["E"] // 60000 * 60000
+                if m in minutes:
+                    with lock:
+                        x = minutes[m]
+                        sym = data["s"][:-4]
+                        previous = x.bars.get(sym)
+                        if "k" in data and data["k"]["x"] and previous and previous[1] is None:
+                            test = Minute(m)
+                            test.add(msg, ts)
+                            if test.bad or test.bars[sym][0] != previous[0]:
+                                raise ValueError(
+                                    (
+                                        "late conflict",
+                                        sym,
+                                        test.bad,
+                                        [
+                                            i
+                                            for i, (a, b) in enumerate(
+                                                zip(test.bars.get(sym, [()])[0], previous[0])
+                                            )
+                                            if a != b
+                                        ],
+                                    )
+                                )
+                        else:
+                            x.add(msg, ts)
+
+    def pull():
+        guard = None
+        if Path("/opt/freqtrade").exists():
+            from freqtrade.request_guard_http import configured_guard
+
+            guard = configured_guard()
+            if guard is None:
+                raise ValueError("missing live request guard")
+        with requests.Session() as s:
+            while not done.is_set():
+                t = now()
+                r = tape(s, guard)
+                at = now()
+                r.raise_for_status()
+                weight = int(r.headers["x-mbx-used-weight-1m"])
+                pause = wait_seconds(t, at, int(r.headers["x-mbx-used-weight-1m"]))
+                rows = r.json()
+                with lock:
+                    if prices.data and rows[0]["id"] > max(prices.data) + 1:
+                        print("ID_GAP", rows[0]["id"] - max(prices.data) - 1)
+                    prices.add(dict(send=t, received=at, data=rows, status=200), at)
+                if t // 10000 != at // 10000 or not hasattr(pull, "prev") or t - pull.prev > 9000:
+                    print("QUOTA", at, weight, len(prices.data), flush=True)
+                    pull.prev = t
+                done.wait(max(pause, 1.2 - (now() - t) / 1000) if guard is not None else pause)
+
+    def fetch_cash():
+        for m in list(minutes)[:-1]:
+            if done.wait(max(0, (m + 200 - now()) / 1000)):
+                return
+            stocks[m] = cash(m)
+
+    def recover(m):
+        if done.wait(max(0, (m + 61200 - now()) / 1000)):
+            return
+        minute = minutes[m]
+        for sym in SYMS:
+            if sym in minute.bars or sym == "SOXL":
+                continue
+            r = get(
+                "https://fapi.binance.com/fapi/v1/klines",
+                params=dict(symbol=sym + "USDT", interval="1m", startTime=m, limit=2),
+                timeout=2,
+            )
+            r.raise_for_status()
+            if int(r.headers["x-mbx-used-weight-1m"]) >= 1500:
+                raise ValueError("quota")
+            data = r.json()
+            if len(data) != 2 or data[1][0] != m + 60000:
+                continue
+            row = data[0]
+            at = now()
+            if row[0] != m or row[6] != m + 59999 or at <= row[6]:
+                raise ValueError("wrong close")
+            values = (m, *map(D, row[1:6]), row[6], D(row[7]), row[8], D(row[9]), D(row[10]))
+            o, h, l, c = values[1:5]
+            if (
+                not 0 < l <= min(o, c) <= max(o, c) <= h
+                or not 0 <= values[9] <= values[5]
+                or not 0 <= values[10] <= values[7]
+                or row[8] < 0
+            ):
+                raise ValueError("bad bar")
+            with lock:
+                if sym not in minute.bars:
+                    minute.bars[sym] = (values, None, None)
+                    minute.last = max(minute.last, at)
+                    print("REST_CLOSE", sym, m, at - m - 60000)
+                elif minute.bars[sym][0] != values:
+                    raise ValueError("close conflict")
+
+    stocks = {}
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(job) for job in (push, pull, fetch_cash)]
+        try:
+            print("first", first, flush=True)
+            done.wait(max(0, (first + 200 - now()) / 1000))
+            sources = future(first)
+            stream = Stream(first + 60000)
+            cache = {}
+            for m in list(minutes)[:-1]:
+                minute = minutes[m]
+                jobs.append(pool.submit(recover, m))
+                joined = False
+                for tick in range(m + 60000, m + 120000, 5000):
+                    done.wait(max(0, (tick - now()) / 1000))
+                    for job in jobs:
+                        if job.done():
+                            job.result()
+                    ready = False
+                    while now() < tick + 4200:
+                        with lock:
+                            received = now()
+                            if (
+                                tick <= received < tick + 4200
+                                and minute.ready(tick, received)
+                                and prices.ready(minute, tick, received)
+                            ):
+                                ready = True
+                                rows = minute.rows()
+                                prints = [
+                                    dict(r, received=at)
+                                    for r, at in prices.data.values()
+                                    if first <= r["time"] < tick and at <= received
+                                ]
+                                break
+                        done.wait(0.02)
+                    if not ready:
+                        with lock:
+                            if "SOXL" in minute.bars:
+                                bar, i, j = minute.bars["SOXL"]
+                                a = [prices.data[k][0] for k in range(i, j + 1) if k in prices.data]
+                                print(
+                                    "TAPE",
+                                    i,
+                                    j,
+                                    len(a),
+                                    bar[8],
+                                    "vol",
+                                    sum(D(r["qty"]) for r in a),
+                                    bar[5],
+                                    "first",
+                                    min(prices.data, default=None),
+                                    "last",
+                                    max(prices.data, default=None),
+                                    flush=True,
+                                )
+                            latest = max(
+                                (r["time"] for r, at in prices.data.values() if at < tick + 4200),
+                                default=0,
+                            )
+                            print(
+                                "GATE",
+                                tick,
+                                "minute",
+                                minute.ready(tick, tick + 4200),
+                                "last_trade_minus_tick_ms",
+                                latest - tick,
+                                "missing_bars",
+                                sorted(set(SYMS) - set(minute.bars)),
+                                flush=True,
+                            )
+                        missed.append(tick)
+                        print(
+                            "INCOMPLETE",
+                            tick,
+                            len(minute.marks),
+                            len(minute.bars),
+                            minute.bad,
+                            prices.bad,
+                            flush=True,
+                        )
+                        continue
+                    if not joined:
+                        for sym in SYMS:
+                            row = rows[sym]
+                            if sources[sym]["bars"][-1][0] + 60000 != row[0]:
+                                raise ValueError("missing minute")
+                            sources[sym]["bars"].append(
+                                [float(v) if isinstance(v, D) else v for v in row]
+                            )
+                            sources[sym]["observed"] = minute.last
+                        joined = True
+                    bars, f = frames(
+                        sources,
+                        stocks[m],
+                        pd.DataFrame(prints),
+                        tick,
+                        stream.start,
+                        observed=received,
+                        cache=cache,
+                        wait_ms=4200,
+                    )
+                    stream.ingest(bars, f, tick)
+                    if tick not in stream.engine.hedge_tape_decision_clocks(
+                        pd.Timestamp(tick, unit="ms").floor("min")
+                    ):
+                        continue
+                    state = dict(
+                        positions={},
+                        pending_orders={},
+                        pending_reductions={},
+                        equity=99.0,
+                        available_cash=99.0,
+                        previous_mark_closes={KEY: float(rows["mark"][4])},
+                    )
+                    result = stream.decide(tick, state)
+                    delay = now() - tick
+                    print(
+                        "CHECK",
+                        tick,
+                        "input",
+                        received - tick,
+                        "total",
+                        delay,
+                        "timely",
+                        delay < 1000,
+                        "orders",
+                        result,
+                        flush=True,
+                    )
+                    if result:
+                        raise ValueError("stop at first intent without a fill source")
+                if not joined:
+                    raise ValueError("joint close unverified")
+            if missed:
+                raise ValueError("missing observation clocks")
+        finally:
+            done.set()
+        for job in jobs:
+            job.result()
+
+
+if __name__ == "__main__":
+    run(int(sys.argv[1]))

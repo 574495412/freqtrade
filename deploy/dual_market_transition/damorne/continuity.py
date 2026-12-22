@@ -31,7 +31,7 @@ def repair(client, first, stop, deadline):
         n = min(1000, stop - first)
         if millis() >= deadline:
             raise ValueError("late repair")
-        ticket = client.guard.acquire(20, max_wait=1)
+        ticket = client.guard.acquire(200, max_wait=1)
         try:
             client.guard.before_transport()
             if millis() >= deadline:
