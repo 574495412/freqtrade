@@ -85,6 +85,29 @@ def run(k, owner):
     with closing(sqlite3.connect((root / "trades.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         rows = db.execute("select pair,amount,is_short from trades where is_open=1").fetchall()
         ids = {str(t[0]) for t in db.execute("select order_id from orders where ft_is_open=1")}
+    if future:
+        from ownership import observe
+
+        try:
+            print("Leo matches", observe(before["pid"], account, orders))
+        except Exception as err:
+            print("Leo unverified", type(err).__name__)
+        print(
+            "HYPE only",
+            all(
+                x["symbol"] == "HYPEUSDT"
+                for x in orders + account["positions"]
+                if "positionAmt" not in x or Decimal(x["positionAmt"])
+            ),
+        )
+    else:
+        uni = sum(
+            Decimal(x["free"]) + Decimal(x["locked"])
+            for x in account["balances"]
+            if x["asset"] == "UNI"
+        )
+        own = sum(Decimal(str(r[1])) for r in rows if r[0] == "UNI/USDT")
+        print("UNI relative to ledger", "below" if uni < own else "above" if uni > own else "equal")
     remote = {str(x["orderId"]) for x in orders}
     print(
         k,

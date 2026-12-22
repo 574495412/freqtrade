@@ -43,3 +43,23 @@ class TestDetails(unittest.TestCase):
             dict(positions=[dict(symbol="ETHUSDT", positionAmt="-1")]),
         )
         self.assertEqual((f["extra"], f["size_diff"], f["absent"]), (0, 0, 0))
+
+    def test_ownership(self):
+        import tempfile, sqlite3
+        from pathlib import Path
+        from deploy.dual_market_transition.ownership import reconcile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "test.db"
+            db = sqlite3.connect(p)
+            db.executescript("""create table grid_state(singleton,symbol,quantity);
+            insert into grid_state values(1,'HYPEUSDT','1.00');
+            create table orders(client_id,broker_order_id,released);
+            insert into orders values('a',4,0),('b',9,1);""")
+            db.close()
+            pos = [dict(symbol="HYPEUSDT", positionAmt="1")]
+            orders = [dict(symbol="HYPEUSDT", clientOrderId="a", orderId=4)]
+            self.assertTrue(all(reconcile(p, pos, orders).values()))
+            orders[0]["orderId"] = 3
+            self.assertFalse(reconcile(p, pos, orders)["orders"])
+            self.assertFalse(reconcile(p, [], orders)["position"])
