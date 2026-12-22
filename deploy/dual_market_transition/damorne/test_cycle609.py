@@ -143,3 +143,50 @@ class TestCycle(TestCase):
         self.f.position = Mock(return_value=1)
         with self.assertRaisesRegex(RuntimeError, "exposure"):
             self.worker.shutdown()
+
+    def test_delayed_long_partials(self):
+        w = self.worker
+        w.mirror = Mock(return_value=True)
+        f = w.future
+        f.position = Mock()
+        f.book._intent = Mock(
+            return_value=({"side": "SELL", "reduceOnly": "true"}, "PARTIALLY_FILLED", 0)
+        )
+        f.book.fills = Mock()
+        w.long_order = (
+            "id",
+            dict(side="sell", quantity="2", expire_at_ms=3000, tape_order_id="x"),
+            D(2),
+            D(0),
+        )
+        for total in (0, 1, 1, 2):
+            f.position.return_value = D(2 - total)
+            f.book.fills.return_value = {1: Mock(quantity=D(total))}
+            w.follow_long()
+        self.assertEqual(
+            [(c.args[0]["quantity"], c.args[1]) for c in w.mirror.call_args_list],
+            [("1", 2), ("1", 1)],
+        )
+        self.assertEqual(len({c.args[0]["tape_order_id"] for c in w.mirror.call_args_list}), 2)
+        f.position.return_value = 1
+        with self.assertRaises(ValueError):
+            w.follow_long()
+
+    def test_expired_fill_no_chase(self):
+        w = self.worker
+        w.mirror = Mock()
+        w.long_order = ("id", dict(side="buy", quantity="1", expire_at_ms=2000), D(0), D(0))
+        w.future.book._intent = Mock(
+            return_value=({"side": "BUY", "reduceOnly": "false"}, "FILLED", 0)
+        )
+        w.future.book.fills = Mock(return_value={1: Mock(quantity=D(1))})
+        w.future.position = Mock(return_value=D(1))
+        w.follow_long()
+        w.mirror.assert_not_called()
+        self.assertIsNone(w.long_order)
+
+    def test_orphan_spot_blocks_short(self):
+        self.cash["free_base"] = D(1)
+        with self.assertRaisesRegex(ValueError, "unmatched spot"):
+            self.worker(self.stream, 1000, 38)
+        self.worker.route.dispatch.assert_not_called()

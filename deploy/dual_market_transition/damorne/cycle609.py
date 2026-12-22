@@ -89,6 +89,7 @@ class Cycle:
         self.idle = None
         self.failed = True
         self.last = -1
+        self.long_order = None
         self.db = self.future.book.db
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS decisions(t INTEGER PRIMARY KEY,status TEXT NOT NULL)"
@@ -202,6 +203,17 @@ class Cycle:
                 self.idle = (tick, state, cash)
             else:
                 self.idle = None
+        if (
+            cash["free_base"]
+            and not cash["working"]
+            and not state["positions"].get(KEY, {}).get("LONG")
+            and not (
+                self.long_order
+                and self.long_order[1]["side"] == "sell"
+                and self.clock() < self.long_order[1]["expire_at_ms"]
+            )
+        ):
+            raise ValueError("unmatched spot inventory")
         cursor, change = notify_fills(stream, tick, state, events, self.account.cursor)
         if not change:
             change = stream.decide(tick, state)
@@ -224,6 +236,8 @@ class Cycle:
                     raise ValueError("idle account changed")
                 state = fresh
             self.replace(stream, tick, mark, state, cash, cursor, change)
+        elif self.long_order is not None and not cash["working"]:
+            self.follow_long()
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES(1,?,?)", (cursor, tick))
@@ -257,6 +271,8 @@ class Cycle:
                 or any(i > (cursor if cursor is not None else -1) for i, _, _ in events)
             ):
                 raise ValueError("execution during cancellation")
+        # Superseded instructions cannot create a later spot entry.
+        self.long_order = None
         if order is None:
             return
         if "primary" in order and order.get("resting_reduction") is None:
@@ -269,13 +285,48 @@ class Cycle:
                 raise ValueError("missed execution window")
             if event["entry_leverage"] is not None and self.cutover() is not True:
                 raise ValueError("cutover lost")
+            before = self.db.execute("SELECT coalesce(max(rowid),0) FROM intents").fetchone()[0]
             self.route.dispatch(event)
             self.recover()
             if side == "LONG":
-                # Never mirror an unfilled futures instruction.
-                delta = self.future.position() - held
-                if delta and (delta > 0) == (event["side"] == "buy"):
-                    self.mirror(dict(event, quantity=str(abs(delta))), held)
+                ((key,),) = self.db.execute(
+                    "SELECT id FROM intents WHERE rowid>?", (before,)
+                ).fetchall()
+                self.long_order = key, event, held, D(0)
+                self.follow_long()
+
+    def follow_long(self):
+        if self.long_order is None:
+            return
+        key, event, held, seen = self.long_order
+        q, status, _ = self.future.book._intent(key)
+        buy = event["side"] == "buy"
+        sign = 1 if buy else -1
+        total = sum((f.quantity for f in self.future.book.fills(key).values()), D(0))
+        if (
+            q["side"] != event["side"].upper()
+            or q["reduceOnly"] != ("false" if buy else "true")
+            or status == "uncertain"
+            or not 0 <= seen <= total <= amount(event["quantity"])
+            or held + sign * total != self.future.position()
+            or held + sign * total < 0
+        ):
+            raise ValueError("unreconciled long fill")
+        if self.clock() >= event["expire_at_ms"]:
+            self.long_order = None
+            if total != seen:
+                print("SPOT_EXPIRED_DELTA", flush=True)
+            return
+        if total > seen:
+            leg = dict(
+                event,
+                quantity=str(total - seen),
+                tape_order_id=f"{event['tape_order_id']}/{key}/{total}",
+            )
+            if self.mirror(leg, held + sign * seen):
+                self.long_order = key, event, held, total
+        if status not in ("NEW", "PARTIALLY_FILLED"):
+            self.long_order = None
 
     def mirror(self, event, held):
         cash = spot_state(self.spot, self.account.since)
@@ -285,7 +336,7 @@ class Cycle:
         leg = spot_leg(event, held, cash["free_base"], cash["free_cash"], ask)
         if leg is None:
             print("SPOT_BELOW_MINIMUM", flush=True)
-            return
+            return False
         self.spot.submit(
             leg,
             bid=bid,
@@ -297,3 +348,4 @@ class Cycle:
             cutover=self.cutover(),
             feed_ok=not self.stop.is_set(),
         )
+        return True
