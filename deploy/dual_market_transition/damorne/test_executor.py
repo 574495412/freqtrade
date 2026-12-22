@@ -157,3 +157,13 @@ class TestExecution(unittest.TestCase):
         for orders in ([], [dict(self.p, executedQty=".05")], [dict(self.p, symbol="HYPEUSDT")]):
             with self.assertRaises(ValueError):
                 native_state(self.a, [risk], orders, 50, 80, 0, 12)
+
+    def test_guard_read_cost(self):
+        from .executor import request_weight
+
+        self.assertEqual(request_weight("GET", "/fapi/v1/accountConfig", {}), 5)
+        for path in ("/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders"):
+            self.assertEqual(request_weight("GET", path, dict(symbol=SYMBOL)), 1)
+            self.assertEqual(request_weight("GET", path, {}), 40)
+        self.assertEqual(request_weight("GET", "/api/v3/account", {}), 20)
+        self.assertEqual(request_weight("POST", ORDER, dict(symbol=SYMBOL)), 20)

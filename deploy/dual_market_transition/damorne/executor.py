@@ -25,6 +25,23 @@ def millis():
     return time.time_ns() // 1000000
 
 
+def request_weight(method, route, params):
+    """USD-M signed reads only. Retain the existing conservative write/spot budget."""
+    if method == "GET":
+        if route in {"/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders"}:
+            return 1 if params.get("symbol") == SYMBOL else 40
+        if route in {
+            TRADES,
+            "/fapi/v3/positionRisk",
+            "/fapi/v1/symbolConfig",
+            "/fapi/v1/accountConfig",
+            "/fapi/v3/balance",
+            "/fapi/v3/account",
+        }:
+            return 5
+    return 20
+
+
 class Binance:
     """Dedicated session with the Freqtrade shared request budget. No global cancel, wallet transfer or settings endpoints."""
 
@@ -75,7 +92,7 @@ class Binance:
         if timed_read and method != "GET":
             raise ValueError("only reads may be timed")
         ticket = self.guard.acquire(
-            20,
+            request_weight(method, route, params),
             max_wait=10
             if method == "GET"
             else (4 if route in ("/fapi/v1/marginType", "/fapi/v1/leverage") else 1),
