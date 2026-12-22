@@ -252,7 +252,8 @@ def run(n, initial=None, *, consumer=None, stop=None):
         for m in windows():
             if done.wait(max(0, (m + 15000 - now()) / 1000)):
                 return
-            stocks[m] = PreparedCash(cash(m), m + 60000)
+            with public_session() as client:
+                stocks[m] = PreparedCash(cash(m, client=client, stop=done), m + 60000)
 
     stocks = {}
     with ThreadPoolExecutor(4) as pool:
@@ -290,6 +291,9 @@ def run(n, initial=None, *, consumer=None, stop=None):
                             job.result()
                     ready = False
                     while now() < tick + 4200:
+                        for job in jobs:
+                            if job.done():
+                                job.result()
                         with lock:
                             received = now()
                             if (
@@ -387,6 +391,8 @@ def run(n, initial=None, *, consumer=None, stop=None):
                             now() - derived_at,
                             flush=True,
                         )
+                    if consumer is not None:
+                        print("INPUT_CLOCK", tick, received - tick, flush=True)
                     if tick not in stream.engine.hedge_tape_decision_clocks(
                         pd.Timestamp(tick, unit="ms").floor("min")
                     ):

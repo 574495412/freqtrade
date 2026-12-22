@@ -91,7 +91,13 @@ def minute(row):
     )
 
 
-def cash(end):
+def reference_delay(at):
+    # Leave the start of every five-second window for the raw SOXL tape.
+    phase = at % 5000
+    return 0 if 1200 <= phase < 3700 else ((1200 - phase) % 5000) / 1000
+
+
+def cash(end, *, client=None, stop=None):
     def one(sym):
         spot = sym in ("SOXL", "SOXS")
         url = (
@@ -99,7 +105,19 @@ def cash(end):
             if spot
             else "https://fapi.binance.com/fapi/v1/klines"
         )
-        r = get(
+
+        def fetch(url, **kwargs):
+            if client is None:
+                return get(url, **kwargs)
+            while True:
+                with public.slot():
+                    delay = reference_delay(now())
+                    if not delay and not stop.is_set():
+                        return client.get(url, allow_redirects=False, **kwargs)
+                if stop.wait(delay):
+                    raise InterruptedError("reference stopped")
+
+        r = fetch(
             url,
             params=dict(
                 symbol=sym + ("BUSDT" if spot else "USDT"),

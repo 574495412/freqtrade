@@ -185,3 +185,17 @@ class DelayedClose(TestCase):
                 self.assertEqual("NVDA" in minute.bars, expected == "ok")
                 self.assertNotIn("SOXL", minute.bars)
                 self.assertEqual(get.call_count, 1 if status == 429 or weight >= 675 else 2)
+
+    def test_reference_slots(self):
+        from .market609 import reference_delay
+
+        for t in range(10000):
+            wait = round(reference_delay(t) * 1000)
+            self.assertTrue(0 <= wait <= 2500)
+            self.assertTrue(1200 <= (t + wait) % 5000 < 3700)
+        stop, client = Mock(), Mock()
+        stop.wait.return_value = True
+        with patch(__package__ + ".market609.now", return_value=15000):
+            with self.assertRaises(InterruptedError):
+                cash(60000, client=client, stop=stop)
+        client.get.assert_not_called()
