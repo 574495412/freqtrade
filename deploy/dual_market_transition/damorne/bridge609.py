@@ -35,9 +35,23 @@ class AccountClock:
         self.futures, self.binding, self.spot, self.since = futures, binding, spot, since
         self.cursor = None
         self.failed = False
+        self.empty_spot = None
 
     def snapshot(self, mark, funding):
-        cash = spot_state(self.spot, self.since)
+        # An empty unchanged spot journal cannot create a futures fill.
+        # A real spot dispatch always requests an independent fresh spot_state.
+        at = millis()
+        if (
+            self.empty_spot is not None
+            and 0 <= at - self.empty_spot[0] < 60000
+            and self.spot.db.total_changes == self.empty_spot[1]
+        ):
+            cash = dict(self.empty_spot[2])
+        else:
+            cash = spot_state(self.spot, self.since)
+            self.empty_spot = None
+            if not cash["working"] and not cash["free_base"]:
+                self.empty_spot = (at, self.spot.db.total_changes, dict(cash))
         state, events = account_state(
             self.futures, self.binding, mark, self.since, self.cursor, funding
         )

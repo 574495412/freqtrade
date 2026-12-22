@@ -45,3 +45,25 @@ class TestBridge(TestCase):
         ]:
             instructions(self.stream, self.state, {KEY: {side: order}})
             method.assert_called_once()
+
+    def test_idle_spot_journal_invalidates_on_any_change(self):
+        from unittest.mock import patch
+
+        c = self.clock
+        c.spot = Mock()
+        c.spot.db.total_changes = 0
+        empty = dict(working=False, free_base=0, free_cash=20)
+        with (
+            patch(__package__ + ".bridge609.spot_state", return_value=empty) as spot,
+            patch(__package__ + ".bridge609.account_state", return_value=({}, [])) as futures,
+            patch(__package__ + ".bridge609.millis", side_effect=[0, 5000, 60000, 61000, 62000]),
+        ):
+            for t in range(3):
+                c.snapshot(10, 0)
+            self.assertEqual(spot.call_count, 2)
+            c.spot.db.total_changes += 1
+            spot.return_value = dict(empty, working=True)
+            c.snapshot(10, 0)
+            c.snapshot(10, 0)
+            self.assertEqual(spot.call_count, 4)
+            self.assertEqual(futures.call_count, 5)

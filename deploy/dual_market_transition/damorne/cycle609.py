@@ -157,7 +157,7 @@ class Cycle:
                 if mode != "ISOLATED" or len(sides) != 1 or lev != self.saved[0][next(iter(sides))]:
                     raise ValueError("position leverage mismatch")
             self.exit_only = True
-        self.idle = None
+        self.idle = None if active else (self.clock(), state, cash)
         self.failed = False
 
     def shutdown(self, *, reconnecting=False):
