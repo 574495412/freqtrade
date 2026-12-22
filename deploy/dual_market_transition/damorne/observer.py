@@ -92,7 +92,13 @@ def need_page(first, clock, last_time, last_id, high_id):
     ):
         return True
     boundary = clock // 5000 * 5000
-    return boundary >= first + 60000 and last_time < boundary and clock >= boundary + 150
+    if boundary < first + 60000:
+        return False
+    if last_time < boundary:
+        return clock >= boundary + 150
+    # Refresh once mid-window when WS confirms new prints. Leave at least
+    # 1.5 s before the next boundary, preserving the normal 1.2 s spacing.
+    return high_id > last_id and last_time < boundary + 2500 and 2500 <= clock - boundary < 3500
 
 
 class PageBudget:

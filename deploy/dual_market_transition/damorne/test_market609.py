@@ -94,9 +94,18 @@ class MarketTest(TestCase):
             if need_page(0, t, last, last // 100, t // 100):
                 calls.append(t)
                 last = t
-        self.assertEqual(len(calls), 29)
+        self.assertEqual(len(calls), 41)
         self.assertEqual(calls[:2], [3500, 7000])
-        self.assertEqual(calls[-1], 115200)
+        self.assertEqual(calls[-2:], [115200, 117500])
+
+    def test_mid_window_overlap(self):
+        from .observer import need_page
+
+        self.assertFalse(need_page(0, 62500, 60200, 10, 10))
+        self.assertTrue(need_page(0, 62500, 60200, 10, 11))
+        self.assertFalse(need_page(0, 62600, 62500, 11, 12))
+        self.assertFalse(need_page(0, 63500, 60200, 10, 11))
+        self.assertTrue(need_page(0, 65150, 62500, 11, 12))
 
     def test_burst_budget_and_recovery(self):
         from .observer import PageBudget, check_page
