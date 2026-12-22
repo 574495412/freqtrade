@@ -71,17 +71,25 @@ def need_page(first, clock, last_time, last_id, high_id):
     return boundary >= first + 60000 and last_time < boundary and clock >= boundary + 150
 
 
-def run(n, initial=None):
-    if not 1 <= n <= 10:
+def run(n, initial=None, *, consumer=None, stop=None):
+    from itertools import count
+
+    if n is None and consumer is None:
+        raise ValueError("unbounded observation requires supervision")
+    if n is not None and not 1 <= n <= 10:
         raise ValueError("observer duration")
     first = (now() // 60000 + 1) * 60000
     if first - now() < 6000:
         first += 60000
-    minutes = {m: Minute(m) for m in range(first, first + (n + 1) * 60000, 60000)}
+
+    def windows():
+        return count(first, 60000) if n is None else range(first, first + n * 60000, 60000)
+
+    minutes = {m: Minute(m) for m in range(first, first + 180000, 60000)}
     prices = Prints()
     missed = []
     lock = threading.Lock()
-    done = threading.Event()
+    done = stop if stop is not None else threading.Event()
 
     high_id = 0
     first_id = None
@@ -94,8 +102,8 @@ def run(n, initial=None):
                 ts = now()
                 data = msg["data"]
                 m = data["k"]["t"] if "k" in data else data["E"] // 60000 * 60000
-                if m in minutes:
-                    with lock:
+                with lock:
+                    if m in minutes:
                         x = minutes[m]
                         sym = data["s"][:-4]
                         if sym == "SOXL" and "k" in data and data["k"]["n"] > 0:
@@ -165,7 +173,7 @@ def run(n, initial=None):
                 done.wait(max(pause, 1.2 - (now() - t) / 1000) if guard is not None else pause)
 
     def fetch_cash():
-        for m in list(minutes)[:-1]:
+        for m in windows():
             if done.wait(max(0, (m + 15000 - now()) / 1000)):
                 return
             stocks[m] = cash(m)
@@ -218,12 +226,28 @@ def run(n, initial=None):
             sources = future(first)
             stream = Stream(first + 60000)
             cache = {}
-            for m in list(minutes)[:-1]:
+            for m in windows():
+                if done.is_set():
+                    return
+                with lock:
+                    minutes.setdefault(m + 120000, Minute(m + 120000))
+                    minutes.pop(m - 120000, None)
+                    if n is None:
+                        cutoff = m - 7200000
+                        prices.data = {
+                            k: v for k, v in prices.data.items() if v[0]["time"] >= cutoff
+                        }
+                stocks.pop(m - 60000, None)
+                for job in jobs:
+                    if job.done():
+                        job.result()
+                jobs = [job for job in jobs if not job.done() or job.exception() is not None]
                 minute = minutes[m]
                 jobs.append(pool.submit(recover, m))
                 joined = False
                 for tick in range(m + 60000, m + 120000, 5000):
-                    done.wait(max(0, (tick - now()) / 1000))
+                    if done.wait(max(0, (tick - now()) / 1000)):
+                        return
                     for job in jobs:
                         if job.done():
                             job.result()
@@ -280,6 +304,8 @@ def run(n, initial=None):
                                 sorted(set(SYMS) - set(minute.bars)),
                                 flush=True,
                             )
+                        if consumer is not None:
+                            raise ValueError("incomplete live clock")
                         missed.append(tick)
                         print(
                             "INCOMPLETE",
@@ -299,6 +325,8 @@ def run(n, initial=None):
                             sources[sym]["bars"].append(
                                 [float(v) if isinstance(v, D) else v for v in row]
                             )
+                            if n is None:
+                                del sources[sym]["bars"][: -(8382 if sym == "SOXL" else 180)]
                             sources[sym]["observed"] = minute.last
                         joined = True
                     bars, f = frames(
@@ -306,7 +334,7 @@ def run(n, initial=None):
                         stocks[m],
                         pd.DataFrame(prints),
                         tick,
-                        stream.start,
+                        max(stream.start, m - 7200000) if n is None else stream.start,
                         observed=received,
                         cache=cache,
                         wait_ms=4200,
@@ -315,6 +343,11 @@ def run(n, initial=None):
                     if tick not in stream.engine.hedge_tape_decision_clocks(
                         pd.Timestamp(tick, unit="ms").floor("min")
                     ):
+                        continue
+                    if consumer is not None:
+                        if done.is_set():
+                            return
+                        consumer(stream, tick, rows["mark"][4])
                         continue
                     state = dict(
                         positions={},
