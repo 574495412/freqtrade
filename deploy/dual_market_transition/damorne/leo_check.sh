@@ -12,5 +12,5 @@ while IFS= read -r -d '' item; do
     esac
 done < "/proc/$pid/environ"
 test "${#vars[@]}" = 3
-nsenter -t "$pid" -m -- runuser -u freqtrade -- env "${vars[@]}" OPENBLAS_NUM_THREADS=1 .venv-paper/bin/python -B "$here/leo_readiness.py"
+nsenter -t "$pid" -m -- runuser -u freqtrade -- env "${vars[@]}" OPENBLAS_NUM_THREADS=1 /opt/freqtrade/.venv-paper/bin/python -B "$here/leo_readiness.py"
 test "$pid" = "$(systemctl show -p MainPID --value freqtrade-live-futures)"
