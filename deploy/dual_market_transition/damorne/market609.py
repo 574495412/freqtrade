@@ -16,7 +16,7 @@ def session():
     if Path("/opt/freqtrade").exists():
         from freqtrade.request_guard_http import GuardedSession
 
-        return GuardedSession(max_wait=1)
+        return GuardedSession(max_wait=10)
     return requests.Session()
 
 
@@ -114,7 +114,7 @@ def cash(end):
             raise ValueError(sym + " bad clock")
         return sym, dict(observed=now(), bars=list(map(minute, rows)))
 
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(1) as pool:
         out = dict(pool.map(one, [s for s in (*WEIGHTS, "SOXL", "SOXS") if s != "MPWR"]))
     print("BINANCE_REFERENCE", end, len(out), "unknown MPWR", flush=True)
     return out

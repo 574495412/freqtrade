@@ -18,7 +18,7 @@ URL = (
 
 
 def tape(s, guard):
-    ticket = guard.acquire(5, max_wait=0.3) if guard is not None else None
+    ticket = guard.acquire(5, max_wait=4) if guard is not None else None
     try:
         if guard is not None:
             guard.before_transport()
@@ -111,7 +111,7 @@ def run(n):
 
     def fetch_cash():
         for m in list(minutes)[:-1]:
-            if done.wait(max(0, (m + 200 - now()) / 1000)):
+            if done.wait(max(0, (m + 15000 - now()) / 1000)):
                 return
             stocks[m] = cash(m)
 
@@ -159,7 +159,7 @@ def run(n):
         jobs = [pool.submit(job) for job in (push, pull, fetch_cash)]
         try:
             print("first", first, flush=True)
-            done.wait(max(0, (first + 200 - now()) / 1000))
+            done.wait(max(0, (first + 2500 - now()) / 1000))
             sources = future(first)
             stream = Stream(first + 60000)
             cache = {}
