@@ -43,6 +43,22 @@ class TestCycle(TestCase):
             KEY: {"SHORT": self.order}
         }
 
+    def test_expired_before_recovery_only(self):
+        from .cycle609 import ExpiredInput
+
+        w = self.worker
+        w.clock = lambda: 6000
+        w.recover.reset_mock()
+        with self.assertRaises(ExpiredInput):
+            w(self.stream, 1000, 38)
+        w.recover.assert_not_called()
+        w.route.dispatch.assert_not_called()
+        self.assertFalse(w.failed)
+        self.assertIsNone(w.db.execute("SELECT t FROM decisions").fetchone())
+        w.failed = True
+        with self.assertRaisesRegex(ValueError, "clock blocked"):
+            w(self.stream, 1000, 38)
+
     def test_route_and_dedupe(self):
         w = self.worker
         w(self.stream, 1000, 38)

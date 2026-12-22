@@ -3,6 +3,7 @@
 import threading
 from queue import Queue, Empty
 from .executor import millis
+from .cycle609 import ExpiredInput
 from .observer import run
 from .production609 import session
 from .supervise609 import deadlines
@@ -52,6 +53,14 @@ def serve(worker, stop, feed=run, *, parent=None):
                 if not stop.is_set():
                     worker(stream, tick, mark)
                     print("RECONCILED_CLOCK", tick, millis() - tick, flush=True)
+            except ExpiredInput as exc:
+                # Only the pre-decision age gate raises this. Never retry an
+                # interrupted decision or an unknown exchange response.
+                if worker.failed:
+                    raise
+                print("EXPIRED_INPUT_MS", tick, exc.args[0], flush=True)
+                failures.append(exc)
+                stop.set()
             finally:
                 ack.set()
     finally:

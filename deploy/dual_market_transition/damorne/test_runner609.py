@@ -46,6 +46,20 @@ class TestRunner(TestCase):
         w.assert_not_called()
         w.shutdown.assert_called_once()
 
+    @patch(__package__ + ".runner609.deadlines", return_value=(None, None))
+    def test_stale_input_vs_interrupted_decision(self, _):
+        from .runner609 import FeedLost, ExpiredInput
+
+        def feed(n, consumer, stop):
+            consumer(None, 10, 41)
+
+        for failed, error in [(False, FeedLost), (True, ExpiredInput)]:
+            w = Mock(failed=failed, side_effect=ExpiredInput(5010))
+            with self.assertRaises(error):
+                serve(w, Event(), feed, parent=Event())
+            w.assert_called_once()
+            w.shutdown.assert_called_once_with(**({} if failed else {"reconnecting": True}))
+
     def test_reconnect_after_reader_failure(self):
         from .runner609 import FeedLost
 

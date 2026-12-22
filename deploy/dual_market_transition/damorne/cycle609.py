@@ -76,6 +76,10 @@ def spot_leg(event, held, owned, cash, ask):
     return dict(event, quantity=str(q), entry_leverage=None)
 
 
+class ExpiredInput(ValueError):
+    """No decision started. Rebuild the feed without replaying this tick."""
+
+
 class Cycle:
     def __init__(self, account, route, book, cutover, funding, stop, clock=millis):
         self.account = account
@@ -217,13 +221,13 @@ class Cycle:
         self.recover()
 
     def __call__(self, stream, tick, mark):
-        if (
-            self.failed
-            or tick <= self.last
-            or self.stop.is_set()
-            or not 0 <= self.clock() - tick < 5000
-        ):
+        if self.failed or tick <= self.last or self.stop.is_set():
             raise ValueError("clock blocked")
+        age = self.clock() - tick
+        if age < 0:
+            raise ValueError("future clock")
+        if age >= 5000:
+            raise ExpiredInput(age)
         self.failed = True
         if self.saved is not None:
             restore(stream, self.saved, self.last)
