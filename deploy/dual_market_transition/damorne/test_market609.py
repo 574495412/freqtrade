@@ -51,3 +51,36 @@ class MarketTest(TestCase):
         self.assertEqual(guard.acquire.call_count, 2)
         s.get.assert_called_once()
         guard.release.assert_called_once_with(1)
+
+    def test_queue_exception_releases(self):
+        from .quota609 import Queue
+
+        q = Queue()
+        with self.assertRaises(ValueError), q.slot(True):
+            raise ValueError()
+        self.assertFalse(q.busy)
+        self.assertEqual(q.urgent, 0)
+
+    def test_tape_precedes_background(self):
+        from .quota609 import Queue
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        q = Queue()
+        order = []
+
+        def submit(urgent):
+            with q.slot(urgent):
+                order.append(urgent)
+
+        with ThreadPoolExecutor(2) as pool:
+            with q.slot():
+                a = pool.submit(submit, False)
+                b = pool.submit(submit, True)
+                until = time.monotonic() + 2
+                while not q.urgent and time.monotonic() < until:
+                    time.sleep(0.001)
+                self.assertEqual(q.urgent, 1)
+            a.result()
+            b.result()
+        self.assertEqual(order, [True, False])

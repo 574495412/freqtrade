@@ -10,6 +10,7 @@ import time
 import pandas as pd
 import numpy as np
 import requests
+from .quota609 import public
 
 
 def session():
@@ -21,7 +22,7 @@ def session():
 
 
 def get(*args, **kwargs):
-    with session() as s:
+    with public.slot(), session() as s:
         return s.get(*args, **kwargs)
 
 
@@ -128,13 +129,14 @@ def future(end):
         t = end - n * 60000
         rows = []
         while t < end:
-            r = s.get(
-                "https://fapi.binance.com/fapi/v1/klines",
-                params=dict(
-                    symbol=sym + "USDT", interval="1m", startTime=t, endTime=end - 1, limit=1000
-                ),
-                timeout=8,
-            )
+            with public.slot():
+                r = s.get(
+                    "https://fapi.binance.com/fapi/v1/klines",
+                    params=dict(
+                        symbol=sym + "USDT", interval="1m", startTime=t, endTime=end - 1, limit=1000
+                    ),
+                    timeout=8,
+                )
             r.raise_for_status()
             x = r.json()
             if not x or x[0][0] != t:

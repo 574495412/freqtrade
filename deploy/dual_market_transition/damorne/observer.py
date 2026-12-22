@@ -3,6 +3,7 @@
 import threading, sys, json
 from pathlib import Path
 import requests
+from .quota609 import public
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
 import pandas as pd
@@ -18,6 +19,11 @@ URL = (
 
 
 def tape(s, guard):
+    with public.slot(urgent=True):
+        return _tape(s, guard)
+
+
+def _tape(s, guard):
     ticket = guard.acquire(5, max_wait=4) if guard is not None else None
     try:
         if guard is not None:
@@ -107,6 +113,8 @@ def run(n):
             guard = configured_guard()
             if guard is None:
                 raise ValueError("missing live request guard")
+        if done.wait(max(0, (first - 1500 - now()) / 1000)):
+            return
         with requests.Session() as s:
             while not done.is_set():
                 t = now()
