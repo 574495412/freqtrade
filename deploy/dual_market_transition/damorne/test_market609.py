@@ -150,3 +150,38 @@ class MarketTest(TestCase):
         pd.testing.assert_frame_equal(b, d)
         with self.assertRaisesRegex(ValueError, "lost live quote"):
             mirrors(tape, bids.iloc[-1:], state, mem)
+
+
+class DelayedClose(TestCase):
+    def test_publication_lag(self):
+        from threading import Lock
+        from . import observer
+        from .market609 import Minute
+
+        for weight, status, second, expected in [
+            (100, 200, 60000, "ok"),
+            (675, 200, 60000, "hold"),
+            (100, 429, 60000, "error"),
+            (100, 200, 120000, "error"),
+        ]:
+            minute = Minute(0)
+            done = Mock()
+            done.wait.return_value = done.is_set.return_value = False
+            row = [0, "1", "2", "1", "2", "3", 59999, "5", 1, "1", "2"]
+            reply = Mock(status_code=status, headers={"x-mbx-used-weight-1m": str(weight)})
+            reply.json.side_effect = [[row], [row, [second]]]
+            with (
+                patch.object(observer, "public_session") as session,
+                patch.object(observer, "SYMS", ["SOXL", "NVDA"]),
+                patch.object(observer, "now", return_value=62500),
+            ):
+                get = session.return_value.__enter__.return_value.get
+                get.return_value = reply
+                if expected == "error":
+                    with self.assertRaises(ValueError):
+                        observer.recover_closes(minute, Lock(), done)
+                else:
+                    observer.recover_closes(minute, Lock(), done)
+                self.assertEqual("NVDA" in minute.bars, expected == "ok")
+                self.assertNotIn("SOXL", minute.bars)
+                self.assertEqual(get.call_count, 1 if status == 429 or weight >= 675 else 2)

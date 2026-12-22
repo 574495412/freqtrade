@@ -19,7 +19,7 @@ from .market609 import (
     future,
     now,
     wait_seconds,
-    get,
+    session as public_session,
 )
 
 URL = (
@@ -88,6 +88,61 @@ def need_page(first, clock, last_time, last_id, high_id):
         return True
     boundary = clock // 5000 * 5000
     return boundary >= first + 60000 and last_time < boundary and clock >= boundary + 150
+
+
+def recover_closes(minute, lock, done):
+    # Only a subsequent real bar proves closure. Retry publication lag once,
+    # never a transport failure, conflicting close, or exchange rejection.
+    m = minute.start
+    with public_session() as client:
+        for delay in (450, 2150):
+            if done.wait(max(0, (minute.end + delay - now()) / 1000)):
+                return
+            for sym in SYMS:
+                if sym == "SOXL" or sym in minute.bars:
+                    continue
+                with public.slot():
+                    if done.is_set() or now() >= minute.end + 3900:
+                        return
+                    if sym in minute.bars:
+                        continue
+                    r = client.get(
+                        "https://fapi.binance.com/fapi/v1/klines",
+                        params=dict(symbol=sym + "USDT", interval="1m", startTime=m, limit=2),
+                        timeout=2,
+                        allow_redirects=False,
+                    )
+                if r.status_code != 200:
+                    raise ValueError("close unavailable")
+                if int(r.headers["x-mbx-used-weight-1m"]) >= 675:
+                    print("QUOTA_HOLD", now(), "close", flush=True)
+                    return
+                data = r.json()
+                if not data or (len(data) == 1 and data[0][0] == m):
+                    continue
+                if len(data) != 2 or data[1][0] != minute.end:
+                    raise ValueError("wrong minute sequence")
+                row = data[0]
+                at = now()
+                if type(row[8]) is not int or row[0] != m or row[6] != m + 59999 or at <= row[6]:
+                    raise ValueError("wrong close")
+                values = (m, *map(D, row[1:6]), row[6], D(row[7]), row[8], D(row[9]), D(row[10]))
+                o, h, l, c = values[1:5]
+                if (
+                    not all(v.is_finite() for v in values if isinstance(v, D))
+                    or not 0 < l <= min(o, c) <= max(o, c) <= h
+                    or not 0 <= values[9] <= values[5]
+                    or not 0 <= values[10] <= values[7]
+                    or row[8] < 0
+                ):
+                    raise ValueError("bad bar")
+                with lock:
+                    if sym not in minute.bars:
+                        minute.bars[sym] = (values, None, None)
+                        minute.last = max(minute.last, at)
+                        print("REST_CLOSE", sym, m, at - m - 60000)
+                    elif minute.bars[sym][0] != values:
+                        raise ValueError("close conflict")
 
 
 def run(n, initial=None, *, consumer=None, stop=None):
@@ -199,45 +254,6 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 return
             stocks[m] = PreparedCash(cash(m), m + 60000)
 
-    def recover(m):
-        if done.wait(max(0, (m + 61200 - now()) / 1000)):
-            return
-        minute = minutes[m]
-        for sym in SYMS:
-            if sym in minute.bars or sym == "SOXL":
-                continue
-            r = get(
-                "https://fapi.binance.com/fapi/v1/klines",
-                params=dict(symbol=sym + "USDT", interval="1m", startTime=m, limit=2),
-                timeout=2,
-            )
-            r.raise_for_status()
-            if int(r.headers["x-mbx-used-weight-1m"]) >= 1500:
-                raise ValueError("quota")
-            data = r.json()
-            if len(data) != 2 or data[1][0] != m + 60000:
-                continue
-            row = data[0]
-            at = now()
-            if row[0] != m or row[6] != m + 59999 or at <= row[6]:
-                raise ValueError("wrong close")
-            values = (m, *map(D, row[1:6]), row[6], D(row[7]), row[8], D(row[9]), D(row[10]))
-            o, h, l, c = values[1:5]
-            if (
-                not 0 < l <= min(o, c) <= max(o, c) <= h
-                or not 0 <= values[9] <= values[5]
-                or not 0 <= values[10] <= values[7]
-                or row[8] < 0
-            ):
-                raise ValueError("bad bar")
-            with lock:
-                if sym not in minute.bars:
-                    minute.bars[sym] = (values, None, None)
-                    minute.last = max(minute.last, at)
-                    print("REST_CLOSE", sym, m, at - m - 60000)
-                elif minute.bars[sym][0] != values:
-                    raise ValueError("close conflict")
-
     stocks = {}
     with ThreadPoolExecutor(4) as pool:
         jobs = [pool.submit(job) for job in (push, pull, fetch_cash)]
@@ -264,7 +280,7 @@ def run(n, initial=None, *, consumer=None, stop=None):
                         job.result()
                 jobs = [job for job in jobs if not job.done() or job.exception() is not None]
                 minute = minutes[m]
-                jobs.append(pool.submit(recover, m))
+                jobs.append(pool.submit(recover_closes, minute, lock, done))
                 joined = False
                 for tick in range(m + 60000, m + 120000, 5000):
                     if done.wait(max(0, (tick - now()) / 1000)):
