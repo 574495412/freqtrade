@@ -1,0 +1,45 @@
+diff --git a/agent/research/binance_quant_leaders_20261202_v1/leo_runtime.py b/agent/research/binance_quant_leaders_20261202_v1/leo_runtime.py
+index a51c4f4bc..fc7fd1017 100644
+--- a/agent/research/binance_quant_leaders_20261202_v1/leo_runtime.py
++++ b/agent/research/binance_quant_leaders_20261202_v1/leo_runtime.py
+@@ -755,0 +756 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
++    closed_noticed = set()
+@@ -766 +767 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
+-        if (order.get("s"), order.get("ps"), order.get("x")) != (SYMBOL, "BOTH", "TRADE"):
++        if (order.get("s"), order.get("ps")) != (SYMBOL, "BOTH"):
+@@ -768 +769,4 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
+-        if order.get("X") not in ("PARTIALLY_FILLED", "FILLED") or not isinstance(order.get("c"), str):
++        closed = (order.get("x"), order.get("X")) in (
++            ("CANCELED", "CANCELED"), ("EXPIRED", "EXPIRED"), ("EXPIRED", "EXPIRED_IN_MATCH"))
++        trade = order.get("x") == "TRADE" and order.get("X") in ("PARTIALLY_FILLED", "FILLED")
++        if not (closed or trade) or not isinstance(order.get("c"), str):
+@@ -785,0 +790,5 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
++        # The stream only wakes reconciliation. It cannot release an order.
++        closed_noticed.intersection_update(working)
++        if closed and known_id is not None and filled >= executed and client not in closed_noticed:
++            closed_noticed.add(client)
++            fill_hint.set()
+@@ -857,0 +867,5 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
++    def monitored_exit():
++        return (prepare_mainnet_roots and account_stream is not None
++                and all(not feed.done() for feed in feeds)
++                and any(w[1] == "SELL" and w[5] is not None for w in account_watches().values()))
++
+@@ -886,0 +901 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
++                previous_deadline = runtime.next_order_check_ms
+@@ -887,0 +903,5 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
++                if result in ("holding_grid", "holding_partial_reduction") and monitored_exit():
++                    # Fills, price touches and native deadlines wake this fallback early.
++                    wait_seconds = max(wait_seconds, 5.0)
++                    if tick_ms < runtime.increases_after_ms:
++                        wait_seconds = min(wait_seconds, max(0, (runtime.increases_after_ms - clock_ms()) / 1000))
+@@ -918 +938,8 @@ async def run(runtime, poll_seconds, stopped=None, *, prepare_mainnet_roots=Fals
+-                if prepare_mainnet_roots and snapshot_retries < 3:
++                if prepare_mainnet_roots and step == "tick" and error.changed == ("order_clocks",):
++                    # Do not accept mismatched clocks or replay previous decisions.
++                    # A failed tick may have cleared the previously scheduled root expiry.
++                    wait_seconds = max(wait_seconds, 4.0 if monitored_exit() else 1.0)
++                    if previous_deadline is not None and previous_deadline > tick_ms:
++                        wait_seconds = min(wait_seconds, max(0, (previous_deadline - clock_ms()) / 1000))
++                        runtime.next_order_check_ms = previous_deadline
++                elif prepare_mainnet_roots and snapshot_retries < 3:
