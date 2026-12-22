@@ -290,3 +290,29 @@ class HistoryTest(TestCase):
         stop.wait.assert_not_called()
         self.assertTrue(wait_for_tick(now(), [], stop))
         self.assertFalse(wait_for_tick(now(), [], stop))
+
+
+class PageAdmissionTest(TestCase):
+    def test_only_full_overlap_can_resume(self):
+        from .observer import PageAdmission
+
+        gate = PageAdmission()
+        broken = [dict(id=9), dict(id=11)]
+        self.assertFalse(gate.accept(broken, 10))
+        with self.assertRaisesRegex(ValueError, "raw trade gap"):
+            gate.accept([dict(id=11)], 10)
+        self.assertFalse(gate.accept(broken, 10))
+        self.assertTrue(gate.accept([dict(id=9), dict(id=10), dict(id=11)], 10))
+        self.assertEqual(gate.dropped, 0)
+
+    def test_bounded_discard(self):
+        from .observer import PageAdmission, DiscontinuousPage
+
+        gate = PageAdmission()
+        broken = [dict(id=9), dict(id=9)]
+        for _ in range(2):
+            self.assertFalse(gate.accept(broken, None))
+        with self.assertRaises(DiscontinuousPage):
+            gate.accept(broken, None)
+        with self.assertRaisesRegex(ValueError, "invalid page size"):
+            gate.accept([], None)

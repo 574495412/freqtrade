@@ -125,14 +125,40 @@ class PageBudget:
 PAGE_BUDGET = PageBudget()
 
 
+class DiscontinuousPage(ValueError):
+    """A public snapshot is internally inconsistent. No rows can be committed."""
+
+
 def check_page(rows, expected):
     if not rows or len(rows) > 1000:
         raise ValueError("invalid page size")
     if expected and rows[0]["id"] > expected:
         print("ID_GAP", rows[0]["id"] - expected, flush=True)
         raise ValueError("raw trade gap")
-    if any(row["id"] != rows[0]["id"] + i for i, row in enumerate(rows)):
-        raise ValueError("discontinuous page")
+    for i, row in enumerate(rows):
+        if row["id"] != rows[0]["id"] + i:
+            raise DiscontinuousPage(i, row["id"] - rows[0]["id"] - i)
+
+
+class PageAdmission:
+    """Discard at most two broken snapshots without advancing the tape cursor."""
+
+    def __init__(self):
+        self.dropped = 0
+
+    def accept(self, rows, expected):
+        try:
+            check_page(rows, expected)
+        except DiscontinuousPage as exc:
+            self.dropped += 1
+            print("PAGE_DISCARDED", self.dropped, *exc.args, flush=True)
+            if self.dropped > 2:
+                raise
+            return False
+        if self.dropped:
+            print("PAGE_RESUMED", self.dropped, flush=True)
+            self.dropped = 0
+        return True
 
 
 def recover_closes(minute, lock, done):
@@ -278,6 +304,7 @@ def run(n, initial=None, *, consumer=None, stop=None):
         if done.wait(max(0, (first - 1500 - now()) / 1000)):
             return
         last_time, last_id = 0, None
+        admission = PageAdmission()
         budget = PAGE_BUDGET
         with requests.Session() as s:
             while not done.is_set():
@@ -307,10 +334,11 @@ def run(n, initial=None, *, consumer=None, stop=None):
                     pause = max(pause, hold)
                 with lock:
                     # Never spend additional quota on a known irrecoverable gap.
-                    check_page(rows, last_id + 1 if last_id is not None else first_id)
-                    if last_id is None or rows[-1]["id"] >= last_id:
-                        last_time, last_id = rows[-1]["time"], rows[-1]["id"]
-                    prices.add(dict(send=t, received=at, data=rows, status=200), at)
+                    expected = last_id + 1 if last_id is not None else first_id
+                    if admission.accept(rows, expected):
+                        if last_id is None or rows[-1]["id"] >= last_id:
+                            last_time, last_id = rows[-1]["time"], rows[-1]["id"]
+                        prices.add(dict(send=t, received=at, data=rows, status=200), at)
                 if t // 10000 != at // 10000 or not hasattr(pull, "prev") or t - pull.prev > 9000:
                     print("QUOTA", at, weight, len(prices.data), flush=True)
                     pull.prev = t
