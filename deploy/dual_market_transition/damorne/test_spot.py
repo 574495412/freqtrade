@@ -81,8 +81,21 @@ class SpotTest(unittest.TestCase):
             self.a.recover()
         self.a.recover()
         self.assertEqual(self.a.balances(), (D(".1998"), D("7.8")))
-        with self.assertRaises(ValueError):
+        self.v.request.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
             self.a.submit(dict(self.e, tape_order_id=8, side="sell", limit_price=38.98), **self.x)
+        self.assertEqual(self.v.request.call_args.args[2]["quantity"], "0.199")
+
+    def test_exit_minimum(self):
+        self.a.balances = Mock(return_value=(D(".11"), D("5.0556")))
+        e = dict(self.e, side="sell", quantity=".11", limit_price="45.06")
+        with self.assertRaisesRegex(ValueError, "below executable"):
+            self.a.submit(e, **dict(self.x, bid="45.44", ask="45.46"))
+        self.v.request.assert_not_called()
+        self.v.request.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.a.submit(e, **dict(self.x, bid="45.46", ask="45.47"))
+        self.assertEqual(self.v.request.call_args.args[2]["price"], "45.46")
 
     def test_scope(self):
         s = Mock()

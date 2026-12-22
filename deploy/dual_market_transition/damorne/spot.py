@@ -1,7 +1,7 @@
 """SOXLB long-only order projection. No margin, transfers, or netting against pre-existing balances."""
 
 import hashlib, json, sqlite3
-from decimal import Decimal as D
+from decimal import Decimal as D, ROUND_CEILING, ROUND_DOWN
 from .executor import Binance, SPOT_RESERVED, millis
 
 PAIR = "SOXLBUSDT"
@@ -92,7 +92,7 @@ class SpotExecutor:
             and 0 < q <= 922327
             and 0 < px <= 100000
             and q % D(".001") == px % D(".01") == 0
-            and px * q >= 5
+            and (not buy or px * q >= 5)
         ):
             raise ValueError("spot filters")
         passive = e.get("execution", "passive") == "passive"
@@ -135,8 +135,20 @@ class SpotExecutor:
                     )
                 ):
                     raise ValueError("spot cash exhausted or disabled")
-            elif q > min(owned, D(str(free_base))):
-                raise ValueError("foreign inventory")
+            else:
+                # Round a close down after base-asset fees. Never source other holdings.
+                if owned <= 0 or q - owned >= D(".001"):
+                    raise ValueError("foreign inventory")
+                q = min(q, owned.quantize(D(".001"), rounding=ROUND_DOWN))
+                if q <= 0 or q > D(str(free_base)):
+                    raise ValueError("unavailable inventory")
+                if q * px < 5:
+                    # Improve a crossing sell limit only when the current bid covers it.
+                    floor = (D(5) / q).quantize(D(".01"), rounding=ROUND_CEILING)
+                    if passive or floor > bid or floor > 100000:
+                        raise ValueError("below executable minimum")
+                    px = floor
+                params.update(quantity=format(q, "f"), price=format(px, "f"))
             self.db.execute(
                 "INSERT INTO spot VALUES(?,?,?,0,NULL,'[]')",
                 (key, json.dumps(params), e["expire_at_ms"]),
