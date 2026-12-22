@@ -2,7 +2,7 @@
 Description=DAmorne v609 Binance SOXL and SOXLB shared 200 USDT
 After=network-online.target freqtrade-live-spot.service freqtrade-live-futures.service
 Requisite=freqtrade-live-spot.service freqtrade-live-futures.service
-ConditionPathExists=/opt/damorne-862146977/deploy/dual_market_transition/damorne/launch609.sh
+ConditionPathExists=/opt/damorne-b4d63ba5d/deploy/dual_market_transition/damorne/launch609.sh
 
 [Service]
 Type=exec
@@ -16,4 +16,4 @@ CPUQuota=75%
 MemoryMax=350M
 TimeoutStopSec=90s
 Restart=no
-ExecStart=/bin/sh /opt/damorne-862146977/deploy/dual_market_transition/damorne/launch609.sh --live-200
+ExecStart=/bin/sh /opt/damorne-b4d63ba5d/deploy/dual_market_transition/damorne/launch609.sh --live-200
