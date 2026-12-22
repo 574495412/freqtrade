@@ -60,7 +60,7 @@ def read_page(s, guard, done):
     raise ValueError("no public tape budget")
 
 
-def run(n):
+def run(n, initial=None):
     if not 1 <= n <= 10:
         raise ValueError("observer duration")
     first = (now() // 60000 + 1) * 60000
@@ -295,6 +295,8 @@ def run(n):
                         available_cash=99.0,
                         previous_mark_closes={KEY: float(rows["mark"][4])},
                     )
+                    if initial is not None:
+                        state = dict(initial, previous_mark_closes=state["previous_mark_closes"])
                     result = stream.decide(tick, state)
                     delay = now() - tick
                     print(
@@ -311,6 +313,9 @@ def run(n):
                         flush=True,
                     )
                     if result:
+                        from .bridge609 import instructions
+
+                        print("INTENT_ONLY", instructions(stream, state, result), flush=True)
                         raise ValueError("stop at first intent without a fill source")
                 if not joined:
                     raise ValueError("joint close unverified")
