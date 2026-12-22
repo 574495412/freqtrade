@@ -84,7 +84,11 @@ def need_page(first, clock, last_time, last_id, high_id):
     # Fetch early only if the next 1000-trade page risks losing overlap.
     if clock < first:
         return False
-    if high_id - last_id >= 500:
+    # During bursts a single K-line update can advance hundreds of IDs.
+    # Keep enough overlap before the next page and bound quiet warmup gaps.
+    if high_id - last_id >= 200 or (
+        clock < first + 60000 and clock - max(first, last_time) >= 3500
+    ):
         return True
     boundary = clock // 5000 * 5000
     return boundary >= first + 60000 and last_time < boundary and clock >= boundary + 150

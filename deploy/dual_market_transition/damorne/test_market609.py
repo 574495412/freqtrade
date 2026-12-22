@@ -94,9 +94,21 @@ class MarketTest(TestCase):
             if need_page(0, t, last, last // 100, t // 100):
                 calls.append(t)
                 last = t
-        self.assertEqual(len(calls), 13)
-        self.assertEqual(calls[:2], [50000, 60200])
+        self.assertEqual(len(calls), 29)
+        self.assertEqual(calls[:2], [3500, 7000])
         self.assertEqual(calls[-1], 115200)
+
+    def test_burst_overlap(self):
+        from .observer import need_page
+
+        # 200 IDs at the early page, another 850 before the next poll.
+        last_id = 0
+        for t, high in [(1500, 200), (3100, 1050)]:
+            if need_page(0, t, 0, last_id, high):
+                self.assertLessEqual(high - last_id, 1000)
+                last_id = high
+        self.assertEqual(last_id, 1050)
+        self.assertFalse(need_page(0, 2000, 1000, 0, 199))
 
     def test_boundary_evidence(self):
         from .observer import need_page
