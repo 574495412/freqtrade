@@ -60,6 +60,17 @@ def read_page(s, guard, done):
     raise ValueError("no public tape budget")
 
 
+def need_page(first, clock, last_time, last_id, high_id):
+    # Every 5 s decision needs a real trade on/after the boundary.
+    # Fetch early only if the next 1000-trade page risks losing overlap.
+    if clock < first:
+        return False
+    if high_id - last_id >= 500:
+        return True
+    boundary = clock // 5000 * 5000
+    return boundary >= first + 60000 and last_time < boundary and clock >= boundary + 150
+
+
 def run(n, initial=None):
     if not 1 <= n <= 10:
         raise ValueError("observer duration")
@@ -72,7 +83,11 @@ def run(n, initial=None):
     lock = threading.Lock()
     done = threading.Event()
 
+    high_id = 0
+    first_id = None
+
     def push():
+        nonlocal high_id, first_id
         with connect(URL, open_timeout=6, close_timeout=1) as ws:
             while not done.is_set():
                 msg = json.loads(ws.recv(timeout=5))
@@ -83,6 +98,10 @@ def run(n, initial=None):
                     with lock:
                         x = minutes[m]
                         sym = data["s"][:-4]
+                        if sym == "SOXL" and "k" in data and data["k"]["n"] > 0:
+                            if first_id is None:
+                                first_id = data["k"]["f"]
+                            high_id = max(high_id, data["k"]["L"])
                         previous = x.bars.get(sym)
                         if "k" in data and data["k"]["x"] and previous and previous[1] is None:
                             test = Minute(m)
@@ -115,9 +134,16 @@ def run(n, initial=None):
                 raise ValueError("missing live request guard")
         if done.wait(max(0, (first - 1500 - now()) / 1000)):
             return
+        last_time, last_id = 0, None
         with requests.Session() as s:
             while not done.is_set():
                 t = now()
+                with lock:
+                    base = last_id if last_id is not None else (first_id or 1) - 1
+                    due = need_page(first, t, last_time, base, high_id)
+                if not due:
+                    done.wait(0.04)
+                    continue
                 r = read_page(s, guard, done)
                 if r is None:
                     return
@@ -126,6 +152,9 @@ def run(n, initial=None):
                 weight = int(r.headers["x-mbx-used-weight-1m"])
                 pause = wait_seconds(t, at, int(r.headers["x-mbx-used-weight-1m"]))
                 rows = r.json()
+                last_time, last_id = rows[-1]["time"], rows[-1]["id"]
+                if guard is not None and weight >= guard.weight_rate * 60 * 0.75:
+                    raise ValueError("leave shared headroom")
                 with lock:
                     if prices.data and rows[0]["id"] > max(prices.data) + 1:
                         print("ID_GAP", rows[0]["id"] - max(prices.data) - 1)

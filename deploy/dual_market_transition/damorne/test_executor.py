@@ -167,3 +167,41 @@ class TestExecution(unittest.TestCase):
             self.assertEqual(request_weight("GET", path, {}), 40)
         self.assertEqual(request_weight("GET", "/api/v3/account", {}), 20)
         self.assertEqual(request_weight("POST", ORDER, dict(symbol=SYMBOL)), 20)
+
+    def test_dual_recovery(self):
+        from .supervise609 import recover_both
+        from .spot import SpotExecutor
+
+        self.lost()
+        spot = SpotExecutor(Mock(scope="spot"), ":memory:")
+        self.addCleanup(spot.db.close)
+        binding = Mock(scope="wallet")
+        binding.settings.scope = "test"
+        self.a.slot.ledger.account_scope = "wallet"
+        self.a.slot.ledger.pending_client_id.return_value = self.k
+        self.now = 2000
+        self.venue.request.side_effect = [self.p, [self.t], self.p]
+        self.assertEqual(recover_both(self.a, spot, binding, lambda: self.now), 5000)
+        self.a.slot.settle.assert_not_called()
+        self.now = 5001
+        c = dict(self.p, status="CANCELED")
+        self.venue.request.side_effect = [self.p, [self.t], self.p, {}, c, [self.t], c]
+        self.assertIsNone(recover_both(self.a, spot, binding, lambda: self.now))
+        self.a.slot.settle.assert_called_once_with(self.k, self.a, binding.visible)
+        self.assertEqual(self.a.position(), D("-.04"))
+
+    def test_other_side_recovered_on_failure(self):
+        from .supervise609 import recover_both
+        from .spot import SpotExecutor
+
+        self.lost()
+        spot = SpotExecutor(Mock(scope="spot"), ":memory:")
+        self.addCleanup(spot.db.close)
+        spot.recover = Mock()
+        binding = Mock(scope="wallet")
+        binding.settings.scope = "test"
+        self.a.slot.ledger.account_scope = "wallet"
+        with self.assertRaises(RuntimeError):
+            recover_both(self.a, spot, binding, lambda: self.now)
+        spot.recover.assert_called_once()
+        self.a.slot.settle.assert_not_called()

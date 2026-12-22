@@ -84,3 +84,23 @@ class MarketTest(TestCase):
             a.result()
             b.result()
         self.assertEqual(order, [True, False])
+
+    def test_slow_tape_budget(self):
+        from .observer import need_page
+
+        last = 0
+        calls = []
+        for t in range(100, 120000, 100):
+            if need_page(0, t, last, last // 100, t // 100):
+                calls.append(t)
+                last = t
+        self.assertEqual(len(calls), 13)
+        self.assertEqual(calls[:2], [50000, 60200])
+        self.assertEqual(calls[-1], 115200)
+
+    def test_boundary_evidence(self):
+        from .observer import need_page
+
+        self.assertTrue(need_page(0, 65200, 64999, 90, 91))
+        self.assertFalse(need_page(0, 65200, 65000, 90, 91))
+        self.assertTrue(need_page(0, 65200, 65000, 90, 590))

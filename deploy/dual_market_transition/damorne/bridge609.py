@@ -73,6 +73,8 @@ def signed_observation(n):
     from .spot import SpotExecutor
     from .observer import run
 
+    if not 0 <= n <= 10:
+        raise ValueError("duration")
     with connect("spot") as (spot, _), connect("futures") as (future, settings):
         if spot.writes or future.writes or settings.writes:
             raise PermissionError()
@@ -101,6 +103,8 @@ def signed_observation(n):
 
         initial = check()
         print("SIGNED_FLAT_START", flush=True)
+        if n == 0:
+            return
         try:
             run(n, initial)
         finally:
