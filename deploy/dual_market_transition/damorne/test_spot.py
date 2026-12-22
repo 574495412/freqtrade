@@ -105,3 +105,20 @@ class SpotTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.request("GET", ORDER, dict(symbol="SOXLUSDT"))
         s.request.assert_not_called()
+
+    def test_spot_ownership_budget(self):
+        from .state609 import spot_state
+        from .executor import millis
+
+        self.v.__class__ = Spot
+        account = dict(
+            canTrade=True, balances=[dict(asset="USDT", free="800"), dict(asset="UNI", free="42")]
+        )
+        self.v.request.side_effect = [[], account, []]
+        self.assertEqual(
+            spot_state(self.a, millis() - 2000), dict(free_cash=D(100), free_base=0, working=False)
+        )
+        account["balances"].append(dict(asset="SOXLB", free="1", locked="0"))
+        self.v.request.side_effect = [[], account]
+        with self.assertRaises(ValueError):
+            spot_state(self.a, millis() - 2000)

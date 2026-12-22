@@ -128,3 +128,32 @@ class TestExecution(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.request("DELETE", ORDER, q)
         session.request.assert_not_called()
+
+    def test_native_callback_partial(self):
+        from .state609 import native_state
+        from .stream609 import KEY
+
+        self.lost()
+        with self.assertRaises(ValueError):
+            native_state(self.a, [], [], 50, 80, 0, None)
+        self.now = 1200
+        self.venue.request.side_effect = [self.p, [self.t], self.p]
+        self.a.refresh(self.k)
+        risk = dict(
+            symbol=SYMBOL,
+            positionAmt="-.04",
+            positionSide="BOTH",
+            entryPrice="50",
+            positionInitialMargin=".2",
+            unRealizedProfit="0",
+        )
+        state, events = native_state(self.a, [risk], [self.p], 50, 80, 0, None)
+        self.assertEqual(state["equity"], 98.9992)
+        self.assertEqual(state["positions"][KEY]["SHORT"]["size"], 0.04)
+        self.assertEqual(state["pending_orders"][KEY]["SHORT"]["target_quantity"], 0.12)
+        self.assertEqual(events[0][2]["action"], "open")
+        self.assertEqual(events[0][2]["signed_quantity"], -0.04)
+        self.assertEqual(native_state(self.a, [risk], [self.p], 50, 80, 0, 12)[1], [])
+        for orders in ([], [dict(self.p, executedQty=".05")], [dict(self.p, symbol="HYPEUSDT")]):
+            with self.assertRaises(ValueError):
+                native_state(self.a, [risk], orders, 50, 80, 0, 12)
