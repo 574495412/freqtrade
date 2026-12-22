@@ -143,37 +143,55 @@ def cash(end, *, client=None, stop=None):
     return out
 
 
-def future(end):
-    s = session()
-    frames = {}
-    for sym in SYMS:
-        n = 8382 if sym == "SOXL" else 180
-        t = end - n * 60000
-        rows = []
-        while t < end:
-            with public.slot():
-                r = s.get(
-                    "https://fapi.binance.com/fapi/v1/klines",
-                    params=dict(
-                        symbol=sym + "USDT",
-                        interval="1m",
-                        startTime=t,
-                        endTime=end - 1,
-                        limit=min(1000, (end - t) // 60000),
-                    ),
-                    timeout=8,
-                )
-            r.raise_for_status()
-            x = r.json()
-            if not x or x[0][0] != t:
-                raise ValueError("missing minute")
-            rows.extend(x)
-            t = x[-1][0] + 60000
-        if [x[0] for x in rows] != list(range(end - n * 60000, end, 60000)):
-            raise ValueError("coverage")
-        frames[sym] = dict(observed=now(), bars=rows)
+def _history(client, sym, start, end, stop):
+    rows = []
+    t = start
+    while t < end:
+        if stop is not None and stop.is_set():
+            raise InterruptedError("history stopped")
+        with public.slot():
+            r = client.get(
+                "https://fapi.binance.com/fapi/v1/klines",
+                params=dict(
+                    symbol=sym + "USDT",
+                    interval="1m",
+                    startTime=t,
+                    endTime=end - 1,
+                    limit=min(1000, (end - t) // MIN),
+                ),
+                timeout=8,
+                allow_redirects=False,
+            )
+        r.raise_for_status()
+        x = r.json()
+        if not x or x[0][0] != t or x[-1][0] >= end or x[-1][0] < t:
+            raise ValueError("missing minute")
+        rows.extend(x)
+        t = x[-1][0] + MIN
+    if [x[0] for x in rows] != list(range(start, end, MIN)):
+        raise ValueError("coverage")
+    return rows
 
-    s.close()
+
+def prefetch_soxl(end, stop):
+    # Eight full pages end over six hours before the observation window.
+    with session() as client:
+        return _history(client, "SOXL", end - 8382 * MIN, end - 382 * MIN, stop)
+
+
+def future(end, prefix=(), stop=None):
+    frames = {}
+    with session() as client:
+        for sym in SYMS:
+            n = 8382 if sym == "SOXL" else 180
+            start = end - n * MIN
+            rows = [x for x in prefix if x[0] >= start] if sym == "SOXL" else []
+            if rows and (len(rows) > 8000 or rows[-1][0] >= end - 382 * MIN):
+                raise ValueError("overlapping prefix")
+            rows.extend(_history(client, sym, start + len(rows) * MIN, end, stop))
+            if [x[0] for x in rows] != list(range(start, end, MIN)):
+                raise ValueError("coverage")
+            frames[sym] = dict(observed=now(), bars=rows)
     return frames
 
 

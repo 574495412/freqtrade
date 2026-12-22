@@ -236,3 +236,57 @@ class DelayedClose(TestCase):
             with self.assertRaises(InterruptedError):
                 cash(60000, client=client, stop=stop)
         client.get.assert_not_called()
+
+
+class HistoryTest(TestCase):
+    @patch(__package__ + ".market609.session")
+    def test_prefetch_matches_full_window(self, session):
+        from .market609 import future, prefetch_soxl, MIN
+
+        def page(url, params, **kwargs):
+            start = params["startTime"]
+            end = min(params["endTime"] + 1, start + params["limit"] * MIN)
+            reply = Mock()
+            reply.json.return_value = [[t, params["symbol"]] for t in range(start, end, MIN)]
+            return reply
+
+        client = session.return_value.__enter__.return_value
+        client.get.side_effect = page
+        end = 10000 * MIN
+        prefix = prefetch_soxl(end, None)
+        self.assertEqual(client.get.call_count, 8)
+        for drift in (0, MIN, 2 * MIN):
+            client.get.reset_mock()
+            split = future(end + drift, prefix)
+            self.assertEqual(client.get.call_count, 6)
+            full = future(end + drift)
+            self.assertEqual(client.get.call_count, 20)
+            for key in full:
+                self.assertEqual(split[key]["bars"], full[key]["bars"])
+        with self.assertRaises(ValueError):
+            future(end, prefix[:10] + prefix[11:])
+
+    @patch(__package__ + ".market609.session")
+    def test_stopped_history_never_requests(self, session):
+        from threading import Event
+        from .market609 import prefetch_soxl
+
+        stop = Event()
+        stop.set()
+        with self.assertRaises(InterruptedError):
+            prefetch_soxl(1797950340000, stop)
+        session.return_value.__enter__.return_value.get.assert_not_called()
+
+    def test_warmup_propagates_gap_before_first_tick(self):
+        from concurrent.futures import Future
+        from .observer import now, wait_for_tick
+
+        failed = Future()
+        failed.set_exception(ValueError("raw trade gap"))
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, True]
+        with self.assertRaisesRegex(ValueError, "raw trade gap"):
+            wait_for_tick(now() + 60000, [failed], stop)
+        stop.wait.assert_not_called()
+        self.assertTrue(wait_for_tick(now(), [], stop))
+        self.assertFalse(wait_for_tick(now(), [], stop))

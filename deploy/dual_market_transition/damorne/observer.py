@@ -17,6 +17,7 @@ from .market609 import (
     frames,
     cash,
     future,
+    prefetch_soxl,
     now,
     wait_seconds,
     session as public_session,
@@ -189,6 +190,19 @@ def recover_closes(minute, lock, done):
                         raise ValueError("close conflict")
 
 
+def wait_for_tick(tick, jobs, done):
+    """Propagate a reader failure during warmup without waiting for minute close."""
+    while not done.is_set():
+        for job in jobs:
+            if job.done():
+                job.result()
+        left = tick - now()
+        if left <= 0:
+            return True
+        done.wait(min(0.25, left / 1000))
+    return False
+
+
 def run(n, initial=None, *, consumer=None, stop=None):
     from itertools import count
 
@@ -196,6 +210,10 @@ def run(n, initial=None, *, consumer=None, stop=None):
         raise ValueError("unbounded observation requires supervision")
     if n is not None and not 1 <= n <= 10:
         raise ValueError("observer duration")
+    done = stop if stop is not None else threading.Event()
+    prefix = prefetch_soxl((now() // 60000 + 1) * 60000, done) if n is None else ()
+    if done.is_set():
+        return
     first = (now() // 60000 + 1) * 60000
     if first - now() < 6000:
         first += 60000
@@ -207,7 +225,6 @@ def run(n, initial=None, *, consumer=None, stop=None):
     prices = Prints()
     missed = []
     lock = threading.Lock()
-    done = stop if stop is not None else threading.Event()
 
     high_id = 0
     first_id = None
@@ -311,8 +328,10 @@ def run(n, initial=None, *, consumer=None, stop=None):
         jobs = [pool.submit(job) for job in (push, pull, fetch_cash)]
         try:
             print("first", first, flush=True)
-            done.wait(max(0, (first + 2500 - now()) / 1000))
-            sources = future(first)
+            if not wait_for_tick(first + 2500, jobs, done):
+                return
+            sources = future(first, prefix, done)
+            del prefix
             stream = Stream(first + 60000)
             cache = {}
             for m in windows():
@@ -335,11 +354,8 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 jobs.append(pool.submit(recover_closes, minute, lock, done))
                 joined = False
                 for tick in range(m + 60000, m + 120000, 5000):
-                    if done.wait(max(0, (tick - now()) / 1000)):
+                    if not wait_for_tick(tick, jobs, done):
                         return
-                    for job in jobs:
-                        if job.done():
-                            job.result()
                     ready = False
                     while now() < tick + 4200:
                         for job in jobs:
