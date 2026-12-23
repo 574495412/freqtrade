@@ -16,16 +16,22 @@ class TestProduction(TestCase):
 
     @patch(__package__ + ".production609.paused", return_value=True)
     @patch(__package__ + ".production609.report")
-    def test_retired(self, report, paused):
+    @patch(__package__ + ".production609.unit_pid", return_value=0)
+    @patch(__package__ + ".production609.snapshot")
+    def test_retired(self, snapshot, pid, report, paused):
         pids = dict(spot=1, futures=2)
         s = dict(pid=1, open_orders=0, open_trades=[("NFI", "UNI/USDT", False, 1)])
         f = dict(pid=2, open_orders=0, open_trades=[])
-        report.side_effect = lambda m: s if m == "spot" else f
+        snapshot.return_value = s
+        report.return_value = f
         self.assertTrue(retired(pids))
         f["open_orders"] = 1
         self.assertFalse(retired(pids))
         f["open_orders"] = 0
-        s["pid"] = 3
+        s["open_orders"] = 1
+        self.assertFalse(retired(pids))
+        s["open_orders"] = 0
+        pid.return_value = 3
         self.assertFalse(retired(pids))
 
     @patch(__package__ + ".production609.millis")

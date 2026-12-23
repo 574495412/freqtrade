@@ -6,6 +6,7 @@ from decimal import Decimal as D
 from pathlib import Path
 import fcntl
 import threading
+from ..inspect_both import pid as unit_pid, ROOT, snapshot
 from .binding import Binding, protected_floor
 from .bridge609 import AccountClock
 from .cycle609 import Cycle
@@ -26,6 +27,8 @@ def paused(market, pid):
     if b"FREQTRADE__INITIAL_STATE=paused" not in env:
         return False
     if market == "futures":
+        if b"LEO_HOST_ONLY=1" not in env:
+            return False
         paths = [
             fd.readlink().name
             for fd in (proc / "fd").iterdir()
@@ -45,13 +48,19 @@ def paused(market, pid):
 
 
 def retired(pids):
-    for market in ("spot", "futures"):
-        data = report(market)
-        if data["pid"] != pids[market] or data["open_orders"] or not paused(market, data["pid"]):
-            return False
-        if any(market != "spot" or row[1] != "UNI/USDT" for row in data["open_trades"]):
-            return False
-    return True
+    if unit_pid("spot") != 0:
+        return False
+    legacy = snapshot(ROOT / "mainnet-100-20261109/spot/trades.sqlite")
+    if legacy["open_orders"] or any(row[1] != "UNI/USDT" for row in legacy["open_trades"]):
+        return False
+    data = report("futures")
+    return (
+        data["pid"] == pids["futures"]
+        and not data["open_orders"]
+        and not data["open_trades"]
+        and paused("futures", data["pid"])
+        and unit_pid("spot") == 0
+    )
 
 
 def quote(url, symbol, guard):
@@ -230,7 +239,7 @@ def session(folder, stop, *, authorized=False):
     folder = Path(folder)
     if folder.is_symlink() or folder.stat().st_mode & 0o077 or folder.stat().st_uid != os.getuid():
         raise PermissionError("private state required")
-    pids = {m: report(m)["pid"] for m in ("spot", "futures")}
+    pids = {"futures": report("futures")["pid"]}
 
     def cutover():
         return not stop.is_set() and retired(pids)

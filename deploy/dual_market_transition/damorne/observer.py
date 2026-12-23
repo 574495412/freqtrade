@@ -269,6 +269,19 @@ class HistoryPrefix:
 HISTORY = HistoryPrefix()
 
 
+def quiet_observation(stream, minute, prices, tick, latest):
+    """Keep a healthy reader only for an isolated, non-decision observation."""
+    return (
+        tick % 10000 == 5000
+        and stream.asof == tick - 5000
+        and tick - 5000 <= latest < tick
+        and prices.ready(minute, tick - 5000, tick + 4200)
+        and tick not in stream.engine.hedge_tape_decision_clocks(
+            pd.Timestamp(tick, unit="ms").floor("min")
+        )
+    )
+
+
 def run(n, initial=None, *, consumer=None, stop=None):
     from itertools import count
 
@@ -525,6 +538,11 @@ def run(n, initial=None, *, consumer=None, stop=None):
                                 sorted(set(SYMS) - set(minute.bars)),
                                 flush=True,
                             )
+                            if consumer is not None and joined and quiet_observation(
+                                stream, minute, prices, tick, latest
+                            ):
+                                print("SKIP_QUIET_OBSERVATION", tick, flush=True)
+                                continue
                         if consumer is not None:
                             raise ValueError("incomplete live clock")
                         missed.append(tick)
