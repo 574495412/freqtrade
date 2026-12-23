@@ -97,8 +97,12 @@ def reference_delay(at):
     return 0 if 1200 <= phase < 3700 else ((1200 - phase) % 5000) / 1000
 
 
-def cash(end, *, client=None, stop=None):
+def cash(end, *, client=None, stop=None, pushed=None):
+    pushed = pushed or {}
+
     def one(sym):
+        if sym in pushed:
+            return sym, pushed[sym]
         spot = sym in ("SOXL", "SOXS")
         url = (
             "https://api.binance.com/api/v3/klines"
@@ -139,7 +143,7 @@ def cash(end, *, client=None, stop=None):
 
     with ThreadPoolExecutor(1) as pool:
         out = dict(pool.map(one, [s for s in (*WEIGHTS, "SOXL", "SOXS") if s != "MPWR"]))
-    print("BINANCE_REFERENCE", end, len(out), "unknown MPWR", flush=True)
+    print("BINANCE_REFERENCE", end, len(out), "pushed", len(pushed), "unknown MPWR", flush=True)
     return out
 
 

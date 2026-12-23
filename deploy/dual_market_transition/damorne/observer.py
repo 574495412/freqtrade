@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
 import pandas as pd
 from websockets.sync.client import connect
+from websockets.exceptions import ConnectionClosed
 from .stream609 import Stream, KEY
 from .market609 import (
     PreparedCash,
@@ -23,11 +24,7 @@ from .market609 import (
     session as public_session,
 )
 
-URL = (
-    "wss://fstream.binance.com/market/stream?streams="
-    + "/".join(s.lower() + "usdt@kline_1m" for s in SYMS)
-    + "/soxlusdt@markPrice@1s"
-)
+from .push609 import FUTURES_URL as URL, SPOT_URL, ReferenceCloses, aggregate
 
 
 def tape(s, guard):
@@ -80,25 +77,17 @@ def quota_wait(at, weight, guard):
     return (60150 - at % 60000) / 1000
 
 
-def need_page(first, clock, last_time, last_id, high_id):
-    # Every 5 s decision needs a real trade on/after the boundary.
-    # Fetch early only if the next 1000-trade page risks losing overlap.
+def need_page(first, clock, last_time, last_id, high_id, notified=0):
+    # Push drives overlap protection even during warmup. No timer polling
+    # between boundaries on a quiet tape. A late WS gets a bounded REST fallback.
     if clock < first:
         return False
-    # During bursts a single K-line update can advance hundreds of IDs.
-    # Keep enough overlap before the next page and bound quiet warmup gaps.
-    if high_id - last_id >= 200 or (
-        clock < first + 60000 and clock - max(first, last_time) >= 3500
-    ):
+    if high_id - last_id >= 200:
         return True
     boundary = clock // 5000 * 5000
-    if boundary < first + 60000:
+    if boundary < first + 60000 or last_time >= boundary:
         return False
-    if last_time < boundary:
-        return clock >= boundary + 150
-    # Refresh once mid-window when WS confirms new prints. Leave at least
-    # 1.5 s before the next boundary, preserving the normal 1.2 s spacing.
-    return high_id > last_id and last_time < boundary + 2500 and 2500 <= clock - boundary < 3500
+    return clock - boundary >= (150 if notified >= boundary else 850)
 
 
 class PageBudget:
@@ -144,6 +133,33 @@ def check_page(rows, expected):
     for i, row in enumerate(rows):
         if row["id"] != rows[0]["id"] + i:
             raise DiscontinuousPage(i, row["id"] - rows[0]["id"] - i)
+
+
+def verified_suffix(rows, expected, tape):
+    """Ignore a stale hole only when the entire overlap is already verified locally."""
+    if not expected or not 1 <= len(rows) <= 1000 or rows[0]["id"] >= expected:
+        return rows
+    base = rows[0]["id"]
+    offset = expected - base
+    if offset > 1000 or rows[-1]["id"] < expected:
+        return rows
+    if offset < len(rows) and rows[offset]["id"] == expected:
+        return rows
+    if any(key not in tape for key in range(base, expected)):
+        return rows
+    previous = base - 1
+    for index, row in enumerate(rows):
+        key = row["id"]
+        if key >= expected:
+            if key != expected:
+                return rows
+            # check_page still enforces the entire new range before append.
+            print("CACHED_OVERLAP", offset, index, flush=True)
+            return rows[index:]
+        if key <= previous or tape[key][0] != row:
+            return rows
+        previous = key
+    return rows
 
 
 class PageAdmission:
@@ -235,6 +251,24 @@ def wait_for_tick(tick, jobs, done):
     return False
 
 
+class HistoryPrefix:
+    """Only retain already closed, read-only history across short reconnects."""
+
+    def __init__(self):
+        self.end = None
+        self.rows = ()
+
+    def get(self, end, done):
+        if self.end is None or not 0 <= end - self.end <= 60 * 60000:
+            rows = prefetch_soxl(end, done)
+            self.rows, self.end = rows, end
+        # future() fetches the remaining tail and checks the full 8382-minute grid.
+        return self.rows
+
+
+HISTORY = HistoryPrefix()
+
+
 def run(n, initial=None, *, consumer=None, stop=None):
     from itertools import count
 
@@ -243,7 +277,7 @@ def run(n, initial=None, *, consumer=None, stop=None):
     if n is not None and not 1 <= n <= 10:
         raise ValueError("observer duration")
     done = stop if stop is not None else threading.Event()
-    prefix = prefetch_soxl((now() // 60000 + 1) * 60000, done) if n is None else ()
+    prefix = HISTORY.get((now() // 60000 + 1) * 60000, done) if n is None else ()
     if done.is_set():
         return
     first = (now() // 60000 + 1) * 60000
@@ -261,15 +295,43 @@ def run(n, initial=None, *, consumer=None, stop=None):
     high_id = 0
     first_id = None
 
+    refs = ReferenceCloses()
+    notified = 0
+
+    def push_spot():
+        while not done.is_set():
+            try:
+                with connect(SPOT_URL, open_timeout=5, close_timeout=1) as ws:
+                    while not done.is_set():
+                        try:
+                            msg = json.loads(ws.recv(timeout=2))
+                        except TimeoutError:
+                            continue
+                        with lock:
+                            refs.add(msg, now(), spot=True)
+            except (OSError, ConnectionClosed) as exc:
+                print("SPOT_STREAM_RETRY", type(exc).__name__, flush=True)
+                done.wait(15)
+
     def push():
-        nonlocal high_id, first_id
+        nonlocal high_id, first_id, notified
         with connect(URL, open_timeout=6, close_timeout=1) as ws:
             while not done.is_set():
                 msg = json.loads(ws.recv(timeout=5))
                 ts = now()
                 data = msg["data"]
+                if data["e"] == "aggTrade":
+                    last, trade_time = aggregate(msg, ts)
+                    with lock:
+                        notified = max(notified, trade_time)
+                        if first_id is not None:
+                            high_id = max(high_id, last)
+                    continue
                 m = data["k"]["t"] if "k" in data else data["E"] // 60000 * 60000
                 with lock:
+                    refs.add(msg, ts, spot=False)
+                    if data["s"][:-4] not in SYMS:
+                        continue
                     if m in minutes:
                         x = minutes[m]
                         sym = data["s"][:-4]
@@ -317,8 +379,8 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 t = now()
                 with lock:
                     base = last_id if last_id is not None else (first_id or 1) - 1
-                    due = need_page(first, t, last_time, base, high_id)
-                    if due and guard is not None:
+                    due = need_page(first, t, last_time, base, high_id, notified)
+                    if due:
                         due = budget.admit(t, high_id - base)
                 if not due:
                     done.wait(0.04)
@@ -329,9 +391,8 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 at = now()
                 r.raise_for_status()
                 weight = int(r.headers["x-mbx-used-weight-1m"])
-                pause = wait_seconds(t, at, weight)
-                if guard is not None:
-                    pause = 0.085  # Recheck WS high-water mark. PageBudget gates each GET.
+                wait_seconds(t, at, weight)  # Reject invalid weight or clock.
+                pause = 0.085  # PageBudget gates both audit and live reads.
                 rows = r.json()
 
                 hold = quota_wait(at, weight, guard)
@@ -341,25 +402,38 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 with lock:
                     # Never spend additional quota on a known irrecoverable gap.
                     expected = last_id + 1 if last_id is not None else first_id
+                    rows = verified_suffix(rows, expected, prices.data)
                     if admission.accept(rows, expected):
                         if last_id is None or rows[-1]["id"] >= last_id:
                             last_time, last_id = rows[-1]["time"], rows[-1]["id"]
                         prices.add(dict(send=t, received=at, data=rows, status=200), at)
                 if t // 10000 != at // 10000 or not hasattr(pull, "prev") or t - pull.prev > 9000:
-                    print("QUOTA", at, weight, len(prices.data), flush=True)
+                    print(
+                        "QUOTA",
+                        at,
+                        weight,
+                        len(prices.data),
+                        "pages60",
+                        len(budget.starts),
+                        flush=True,
+                    )
                     pull.prev = t
                 done.wait(pause)
 
     def fetch_cash():
+        prior = None
         for m in windows():
             if done.wait(max(0, (m + 15000 - now()) / 1000)):
                 return
+            with lock:
+                pushed = refs.advance(prior, m)
             with public_session() as client:
-                stocks[m] = PreparedCash(cash(m, client=client, stop=done), m + 60000)
+                rows = cash(m, client=client, stop=done, pushed=pushed)
+                prior = stocks[m] = PreparedCash(rows, m + 60000)
 
     stocks = {}
-    with ThreadPoolExecutor(4) as pool:
-        jobs = [pool.submit(job) for job in (push, pull, fetch_cash)]
+    with ThreadPoolExecutor(5) as pool:
+        jobs = [pool.submit(job) for job in (push, pull, fetch_cash, push_spot)]
         try:
             print("first", first, flush=True)
             if not wait_for_tick(first + 2500, jobs, done):
@@ -442,6 +516,11 @@ def run(n, initial=None, *, consumer=None, stop=None):
                                 minute.ready(tick, tick + 4200),
                                 "last_trade_minus_tick_ms",
                                 latest - tick,
+                                "marks_bad_tape_high",
+                                len(minute.marks),
+                                minute.bad,
+                                prices.bad,
+                                high_id,
                                 "missing_bars",
                                 sorted(set(SYMS) - set(minute.bars)),
                                 flush=True,

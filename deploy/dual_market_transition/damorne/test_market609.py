@@ -91,21 +91,21 @@ class MarketTest(TestCase):
         last = 0
         calls = []
         for t in range(100, 120000, 100):
-            if need_page(0, t, last, last // 100, t // 100):
+            if need_page(0, t, last, last // 100, t // 100, t):
                 calls.append(t)
                 last = t
-        self.assertEqual(len(calls), 41)
-        self.assertEqual(calls[:2], [3500, 7000])
-        self.assertEqual(calls[-2:], [115200, 117500])
+        self.assertEqual(len(calls), 14)
+        self.assertEqual(calls[:2], [20000, 40000])
+        self.assertEqual(calls[-2:], [110200, 115200])
 
-    def test_mid_window_overlap(self):
+    def test_mid_window_push_only(self):
         from .observer import need_page
 
         self.assertFalse(need_page(0, 62500, 60200, 10, 10))
-        self.assertTrue(need_page(0, 62500, 60200, 10, 11))
+        self.assertFalse(need_page(0, 62500, 60200, 10, 11))
         self.assertFalse(need_page(0, 62600, 62500, 11, 12))
         self.assertFalse(need_page(0, 63500, 60200, 10, 11))
-        self.assertTrue(need_page(0, 65150, 62500, 11, 12))
+        self.assertTrue(need_page(0, 65150, 62500, 11, 12, 65001))
 
     def test_burst_budget_and_recovery(self):
         from .observer import PageBudget, check_page
@@ -147,7 +147,9 @@ class MarketTest(TestCase):
     def test_boundary_evidence(self):
         from .observer import need_page
 
-        self.assertTrue(need_page(0, 65200, 64999, 90, 91))
+        self.assertFalse(need_page(0, 65200, 64999, 90, 91))
+        self.assertTrue(need_page(0, 65850, 64999, 90, 91))
+        self.assertTrue(need_page(0, 65200, 64999, 90, 91, 65000))
         self.assertFalse(need_page(0, 65200, 65000, 90, 91))
         self.assertTrue(need_page(0, 65200, 65000, 90, 590))
 
