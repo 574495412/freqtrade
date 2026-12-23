@@ -16,7 +16,7 @@ idof() { systemctl show -p MainPID --value "$1"; }
 old() {
     [[ $(idof "$dm") == 262769 && $(idof "$leo") == 261008 && $(idof "$spot") == 245481 ]]
     systemctl is-active --quiet freqtrade-leo-notifications
-    ! systemctl is-active --quiet "$sel.timer" "$sel.service"
+    if systemctl is-active --quiet "$sel.timer" "$sel.service"; then return 1; fi
     cmp "$units/$dm" "$here/$dm"
     cmp "$bot" "/proc/261008/root$bot"
 }
@@ -82,7 +82,7 @@ systemctl stop "$sel.service"
 systemctl restart "$leo"
 for i in {1..90};do
     p=$(idof "$leo")
-    if [[ $p -gt 1 && $p != 261008 ]] && cmp -s "$overlay" "/proc/$p/root$bot" &&
+    if [[ $p -gt 1 && $p != 261008 ]] && nsenter -t "$p" -m -- cmp -s "$overlay" "$bot" &&
        [[ $(ls -l "/proc/$p/fd" | grep -Ec '[.](leo-worker|hype-route)$') == 2 ]];then
         bash "$here/leo_check.sh"
         timeout 60 runuser -u freqtrade -- sh "$here/launch609.sh" --check
