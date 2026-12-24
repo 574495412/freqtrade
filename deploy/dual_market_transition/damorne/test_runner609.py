@@ -92,3 +92,42 @@ class TestRunner(TestCase):
             with self.assertRaises(PermissionError):
                 main(args)
         run.assert_not_called()
+
+    @patch(__package__ + ".runner609.deadlines", return_value=(None, None))
+    def test_flat_quota_stops_reader_and_reconnects_without_clock(self, _):
+        from .runner609 import FeedLost, FlatReadCooldown
+
+        w = Mock(last=10)
+        w.refresh_flat.side_effect = FlatReadCooldown()
+
+        def feed(n, consumer, stop):
+            stop.wait(2)
+
+        with self.assertRaises(FeedLost) as error:
+            serve(w, Event(), feed, parent=Event())
+        self.assertIsInstance(error.exception.__cause__, FlatReadCooldown)
+        w.shutdown.assert_called_once_with(reconnecting=True)
+        w.assert_not_called()
+
+    @patch(__package__ + ".runner609.deadlines", return_value=(None, None))
+    def test_flat_quota_wait_follows_guard_until_clear(self, _):
+        from .runner609 import FeedLost, FlatReadCooldown
+
+        stop = Mock()
+        stop.is_set.return_value = False
+        w = Mock(last=10)
+        w.future.venue.guard.cooldown_delay.side_effect = [65, 5, 0]
+        w.spot.venue.guard.cooldown_delay.return_value = 0
+        error = FeedLost()
+        error.__cause__ = FlatReadCooldown()
+        with (
+            patch(__package__ + ".runner609.session") as session,
+            patch(__package__ + ".runner609.serve", side_effect=[error, None]) as run,
+            patch("time.monotonic", side_effect=[0, 5, 65, 65, 70]),
+        ):
+            session.return_value.__enter__.return_value = w
+            run_account(".", stop, authorized=True)
+            self.assertEqual(run.call_count, 2)
+            stop.wait.assert_called_once_with(30)
+            self.assertEqual(w.future.venue.guard.cooldown_delay.call_count, 3)
+            w.assert_not_called()

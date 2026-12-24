@@ -37,26 +37,29 @@ class AccountClock:
         self.failed = False
         self.empty_spot = None
 
-    def cash_snapshot(self, *, force=False):
+    def cash_snapshot(self, *, force=False, max_age_ms=60000):
         # An empty unchanged spot journal cannot create a futures fill.
         # A real spot dispatch always requests an independent fresh spot_state.
+        # The longer TTL is only used by verified-flat maintenance; callers
+        # must force a fresh spot snapshot before dispatching a cached decision.
         at = millis()
         if (
             not force
             and self.empty_spot is not None
-            and 0 <= at - self.empty_spot[0] < 60000
+            and 0 <= at - self.empty_spot[0] < max_age_ms
             and self.spot.db.total_changes == self.empty_spot[1]
         ):
             cash = dict(self.empty_spot[2])
         else:
-            cash = spot_state(self.spot, self.since)
+            # Do not retain a cache following a failed/blocked real refresh.
             self.empty_spot = None
+            cash = spot_state(self.spot, self.since)
             if not cash["working"] and not cash["free_base"]:
                 self.empty_spot = (at, self.spot.db.total_changes, dict(cash))
         return cash
 
-    def snapshot(self, mark, funding):
-        cash = self.cash_snapshot()
+    def snapshot(self, mark, funding, *, force_spot=False, spot_max_age_ms=60000):
+        cash = self.cash_snapshot(force=force_spot, max_age_ms=spot_max_age_ms)
         state, events = account_state(
             self.futures, self.binding, mark, self.since, self.cursor, funding
         )

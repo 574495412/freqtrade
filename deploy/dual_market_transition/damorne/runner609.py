@@ -3,7 +3,7 @@
 import threading
 from queue import Queue, Empty
 from .executor import millis
-from .cycle609 import ExpiredInput
+from .cycle609 import ExpiredInput, FlatReadCooldown
 from .observer import run
 from .production609 import session
 from .supervise609 import deadlines
@@ -50,7 +50,11 @@ def serve(worker, stop, feed=run, *, parent=None):
                 stream, tick, mark, ack = mailbox.get(timeout=wait)
             except Empty:
                 if not stop.is_set() and not any(t is not None for t in times):
-                    worker.refresh_flat(baseline)
+                    try:
+                        worker.refresh_flat(baseline)
+                    except FlatReadCooldown as exc:
+                        failures.append(exc)
+                        stop.set()
                 continue
             try:
                 if not stop.is_set():
@@ -98,13 +102,36 @@ def run_account(folder, stop, *, authorized=False):
                 # Keep the account lock and service expiry during reconnect backoff.
                 import time
 
-                end = time.monotonic() + min(120, 5 * 2**failures)
-                while not stop.is_set() and time.monotonic() < end:
+                delay = min(120, 5 * 2**failures)
+                quota = isinstance(exc.__cause__, FlatReadCooldown)
+                if quota:
+                    # Follow the actual persisted cooldown rather than warming up
+                    # the feed and making more reads during an exchange hold.
+                    delay = max(
+                        delay,
+                        worker.future.venue.guard.cooldown_delay(),
+                        worker.spot.venue.guard.cooldown_delay(),
+                    )
+                    print("FLAT_QUOTA_WAIT", round(delay, 1), flush=True)
+                end = time.monotonic() + delay
+                while not stop.is_set():
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        # Another consumer may have extended the shared cooldown.
+                        if quota:
+                            remaining = max(
+                                worker.future.venue.guard.cooldown_delay(),
+                                worker.spot.venue.guard.cooldown_delay(),
+                            )
+                            if remaining > 0:
+                                end = time.monotonic() + remaining
+                                continue
+                        break
                     due = [t for t in deadlines(worker.future, worker.spot) if t is not None]
                     if due and min(due) <= millis():
                         worker.recover()
                     else:
-                        stop.wait(0.25)
+                        stop.wait(min(30 if quota and not due else 0.25, remaining))
 
 
 def main(args):

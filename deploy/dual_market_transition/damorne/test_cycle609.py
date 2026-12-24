@@ -66,7 +66,7 @@ class TestCycle(TestCase):
         for at in [10250, 11000, 40250, 41000]:
             w.clock = lambda: at
             w.refresh_flat(-1)
-        self.a.cash_snapshot.assert_called_once_with(force=True)
+        self.a.cash_snapshot.assert_called_once_with(max_age_ms=180000)
         self.a.snapshot.assert_called_once()
         w.clock = lambda: 63300
         self.stream.asof = 60000
@@ -90,7 +90,7 @@ class TestCycle(TestCase):
         self.a.snapshot.return_value = seed(), [], dict(self.cash, working=True)
         with self.assertRaisesRegex(ValueError, "idle account changed"):
             w(self.stream, 1000, 38)
-        self.a.snapshot.assert_called_once()
+        self.a.snapshot.assert_called_once_with(38, 0, force_spot=True)
         w.route.dispatch.assert_not_called()
 
     def test_refresh_never_hides_exposure(self):
@@ -105,6 +105,67 @@ class TestCycle(TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected futures"):
             w.refresh_flat(-1)
         self.assertIsNone(w.idle)
+
+    def test_flat_read_cooldown_is_not_an_interrupted_decision(self):
+        from .cycle609 import FlatReadCooldown
+        from freqtrade.request_guard_core import SharedCooldown
+
+        w = self.worker
+        w.clock = lambda: 10250
+        self.a.cash_snapshot = Mock(side_effect=SharedCooldown("no request sent"))
+        self.f.slot = Mock()
+        self.f.slot.ledger.pending_client_id.return_value = None
+        self.a.binding.stable.return_value = True
+        with self.assertRaises(FlatReadCooldown):
+            w.refresh_flat(-1)
+        self.assertIsNone(w.idle)
+        self.assertFalse(w.failed)
+        w.route.dispatch.assert_not_called()
+        self.assertEqual(w.db.execute("SELECT * FROM decisions").fetchall(), [])
+
+    def test_flat_read_cooldown_with_pending_intent_is_hard_stop(self):
+        from freqtrade.request_guard_core import SharedCooldown
+
+        w = self.worker
+        w.clock = lambda: 10250
+        self.a.cash_snapshot = Mock(side_effect=SharedCooldown("no request sent"))
+        self.f.slot = Mock()
+        self.f.slot.ledger.pending_client_id.return_value = None
+        self.a.binding.stable.return_value = True
+        self.f.book.db.execute(
+            "INSERT INTO intents VALUES('x','{\"side\":\"BUY\"}',12000,'uncertain',1000)"
+        )
+        with self.assertRaises(SharedCooldown):
+            w.refresh_flat(-1)
+        self.assertIsNone(w.idle)
+        w.route.dispatch.assert_not_called()
+
+    def test_flat_read_cooldown_with_reservation_is_hard_stop(self):
+        from freqtrade.request_guard_core import SharedCooldown
+
+        w = self.worker
+        w.clock = lambda: 10250
+        self.a.cash_snapshot = Mock(side_effect=SharedCooldown("no request sent"))
+        self.f.slot = Mock()
+        self.f.slot.ledger.pending_client_id.return_value = "pending"
+        self.a.binding.stable.return_value = True
+        with self.assertRaises(SharedCooldown):
+            w.refresh_flat(-1)
+        self.assertIsNone(w.idle)
+        w.route.dispatch.assert_not_called()
+
+    def test_decision_cooldown_is_not_retried(self):
+        from freqtrade.request_guard_core import SharedCooldown
+
+        w = self.worker
+        w.route.dispatch.side_effect = SharedCooldown("no request sent")
+        with self.assertRaises(SharedCooldown):
+            w(self.stream, 1000, 38)
+        self.assertTrue(w.failed)
+        self.assertEqual(w.db.execute("SELECT * FROM decisions").fetchall(), [(1000, "started")])
+        with self.assertRaises(ValueError):
+            w.initialize(38)
+        w.route.dispatch.assert_called_once()
 
     def test_route_and_dedupe(self):
         w = self.worker

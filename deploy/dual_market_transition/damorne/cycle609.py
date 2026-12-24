@@ -2,7 +2,8 @@
 
 from decimal import Decimal as D, ROUND_DOWN
 import pandas as pd
-from .executor import SPOT_RESERVED, millis
+from freqtrade.request_guard_core import SharedCooldown
+from .executor import SPOT_RESERVED, SYMBOL, millis
 from .stream609 import KEY
 from .bridge609 import instructions
 from .supervise609 import recover_both
@@ -79,6 +80,13 @@ def spot_leg(event, held, owned, cash, ask):
 
 class ExpiredInput(ValueError):
     """No decision started. Rebuild the feed without replaying this tick."""
+
+
+class FlatReadCooldown(RuntimeError):
+    """Quota prevented a pre-decision read with no known owned exposure or pending order."""
+
+
+FLAT_SPOT_CHECK_MS = 180000
 
 
 class Cycle:
@@ -169,6 +177,31 @@ class Cycle:
         self.idle = None if active else (self.clock(), state, cash)
         self.failed = False
 
+    def _defer_flat_read(self, exc):
+        # Called only from read-only flat maintenance, before a decision starts.
+        # Never convert a pending reservation, unknown order or open exposure
+        # to a reconnectable failure. A new session must reverify the account.
+        if (
+            not self.idle
+            or self.long_order
+            or self.exit_only
+            or self.future.position()
+            or self.spot.balances()[0]
+            or self.future.book.unresolved()
+            or self.db.execute(
+                "SELECT 1 FROM intents WHERE state IN ('uncertain','NEW','PARTIALLY_FILLED')"
+            ).fetchone()
+            or self.spot.db.execute("SELECT 1 FROM spot WHERE terminal=0").fetchone()
+            or self.db.execute("SELECT 1 FROM decisions WHERE status!='complete'").fetchone()
+            or self.future.slot is None
+            or self.future.slot.ledger.pending_client_id("incumbent", SYMBOL) is not None
+            or self.account.binding.stable() is not True
+        ):
+            self.idle = None
+            raise exc
+        self.idle = None
+        raise FlatReadCooldown("flat account refresh blocked before transport") from exc
+
     def refresh_flat(self, baseline):
         """Owner thread only. Shift flat GETs away from the minute close."""
         if self.failed or self.stop.is_set() or not self.idle or self.long_order or self.exit_only:
@@ -185,14 +218,26 @@ class Cycle:
         self.refresh_slot = slot
         stamp, state, _ = self.idle
         self.account.since = max(self.account.since, now - 23 * 3600000)
+        try:
+            if phase == 10000:
+                cash = self.account.cash_snapshot(max_age_ms=FLAT_SPOT_CHECK_MS)
+            else:
+                stamp = now
+                state, events, cash = self.account.snapshot(
+                    1, self.funding(), spot_max_age_ms=FLAT_SPOT_CHECK_MS
+                )
+                if (
+                    events
+                    or any(state["positions"].values())
+                    or any(state["pending_orders"].values())
+                ):
+                    raise ValueError("unexpected futures activity while flat")
+        except SharedCooldown as exc:
+            self._defer_flat_read(exc)
+        except BaseException:
+            self.idle = None
+            raise
         self.idle = None
-        if phase == 10000:
-            cash = self.account.cash_snapshot(force=True)
-        else:
-            stamp = now
-            state, events, cash = self.account.snapshot(1, self.funding())
-            if events or any(state["positions"].values()) or any(state["pending_orders"].values()):
-                raise ValueError("unexpected futures activity while flat")
         if cash["working"] or cash["free_base"]:
             raise ValueError("unexpected spot activity while flat")
         self.idle = stamp, state, cash
@@ -315,7 +360,7 @@ class Cycle:
         if change:
             self.idle = None
             if cached:
-                fresh, new, cash = self.account.snapshot(mark, self.funding())
+                fresh, new, cash = self.account.snapshot(mark, self.funding(), force_spot=True)
                 if (
                     new
                     or cash["working"]

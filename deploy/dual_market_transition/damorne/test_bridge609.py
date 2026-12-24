@@ -67,3 +67,30 @@ class TestBridge(TestCase):
             c.snapshot(10, 0)
             self.assertEqual(spot.call_count, 4)
             self.assertEqual(futures.call_count, 5)
+
+    def test_long_flat_only_cache_and_explicit_force(self):
+        from unittest.mock import patch
+
+        c = self.clock
+        c.spot = Mock()
+        c.spot.db.total_changes = 0
+        empty = {"working": False, "free_base": 0, "free_cash": 20}
+        with (
+            patch(__package__ + ".bridge609.spot_state", return_value=empty) as spot,
+            patch(
+                __package__ + ".bridge609.millis",
+                side_effect=[0, 60000, 120000, 180000, 180001, 180002, 180003],
+            ),
+        ):
+            for _ in range(3):
+                c.cash_snapshot(max_age_ms=180000)
+            self.assertEqual(spot.call_count, 1)
+            c.cash_snapshot(max_age_ms=180000)
+            self.assertEqual(spot.call_count, 2)
+            c.cash_snapshot(force=True, max_age_ms=180000)
+            self.assertEqual(spot.call_count, 3)
+            c.spot.db.total_changes += 1
+            spot.return_value = dict(empty, working=True)
+            c.cash_snapshot(max_age_ms=180000)
+            c.cash_snapshot(max_age_ms=180000)
+            self.assertEqual(spot.call_count, 5)
