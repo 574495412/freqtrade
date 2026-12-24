@@ -177,6 +177,31 @@ class Cycle:
         self.idle = None if active else (self.clock(), state, cash)
         self.failed = False
 
+    def flat_cadence_until(self):
+        """Grant a short reader-only cadence lease from verified idle state."""
+        if self.failed or self.stop.is_set() or not self.idle or self.long_order or self.exit_only:
+            return 0
+        stamp, state, cash = self.idle
+        if (
+            not 0 <= self.clock() - stamp < 60000
+            or any(state.get("positions", {}).values())
+            or any(state.get("pending_orders", {}).values())
+            or any(state.get("pending_reductions", {}).values())
+            or cash["working"]
+            or cash["free_base"]
+            or self.future.position()
+            or self.spot.balances()[0]
+            or self.future.book.unresolved()
+            or self.db.execute("SELECT 1 FROM intents WHERE state IN ('uncertain','NEW','PARTIALLY_FILLED')").fetchone()
+            or self.spot.db.execute("SELECT 1 FROM spot WHERE terminal=0").fetchone()
+            or self.db.execute("SELECT 1 FROM decisions WHERE status!='complete'").fetchone()
+            or self.future.slot is None
+            or self.future.slot.ledger.pending_client_id("incumbent", SYMBOL) is not None
+            or self.account.binding.stable() is not True
+        ):
+            return 0
+        return stamp + 60000
+
     def _defer_flat_read(self, exc):
         # Called only from read-only flat maintenance, before a decision starts.
         # Never convert a pending reservation, unknown order or open exposure

@@ -107,6 +107,41 @@ class MarketTest(TestCase):
         self.assertFalse(need_page(0, 63500, 60200, 10, 11))
         self.assertTrue(need_page(0, 65150, 62500, 11, 12, 65001))
 
+    def test_flat_cadence_keeps_raw_overlap_guard(self):
+        from types import SimpleNamespace
+        from .observer import flat_cadence, need_page, skip_flat_clock
+
+        self.assertFalse(flat_cadence(None, 65000))
+        self.assertFalse(flat_cadence(SimpleNamespace(flat_until_ms=True), 65000))
+        lease = SimpleNamespace(flat_until_ms=80000)
+        self.assertTrue(flat_cadence(lease, 65000))
+        self.assertFalse(flat_cadence(lease, 75000))
+        def skip(consumer=lease, tick=65000, clock=65001, joined=True, minute_bad=False, tape_bad=False):
+            return skip_flat_clock(consumer, tick, clock, joined=joined, minute_bad=minute_bad, tape_bad=tape_bad)
+        self.assertTrue(skip())
+        self.assertFalse(skip(consumer=None))
+        self.assertFalse(skip(tick=70000))
+        self.assertFalse(skip(clock=75001))
+        self.assertFalse(skip(joined=False))
+        self.assertFalse(skip(minute_bad=True))
+        self.assertFalse(skip(tape_bad=True))
+        self.assertTrue(need_page(0, 65200, 62500, 11, 12, 65000))
+        self.assertFalse(need_page(0, 65200, 62500, 11, 12, 65000, period=10000))
+        self.assertTrue(need_page(0, 65200, 62500, 11, 211, 65000, period=10000))
+        self.assertTrue(need_page(0, 70200, 62500, 11, 12, 70000, period=10000))
+
+        # With one print every second and WS hints, the periodic polls fall
+        # from 12 to 6 per minute; high-ID push backpressure is unchanged.
+        def pages(period):
+            last = 0
+            calls = []
+            for t in range(60000, 120000, 50):
+                if need_page(0, t, last, last // 1000, t // 1000, t, period=period):
+                    calls.append(t)
+                    last = t
+            return len(calls)
+        self.assertEqual((pages(5000), pages(10000)), (12, 6))
+
     def test_burst_budget_and_recovery(self):
         from .observer import PageBudget, check_page
 

@@ -77,14 +77,30 @@ def quota_wait(at, weight, guard):
     return (60150 - at % 60000) / 1000
 
 
-def need_page(first, clock, last_time, last_id, high_id, notified=0):
+def flat_cadence(consumer, clock):
+    # Only the account owner can publish a finite verified-flat lease. Audits,
+    # startup uncertainty, stale snapshots and exposure retain the 5s cadence.
+    until = getattr(consumer, "flat_until_ms", 0)
+    return type(until) is int and clock + 5000 < until
+
+
+def skip_flat_clock(consumer, tick, clock, *, joined, minute_bad, tape_bad):
+    return (
+        joined and not minute_bad and not tape_bad and tick % 10000 == 5000
+        and flat_cadence(consumer, max(tick, clock))
+    )
+
+
+def need_page(first, clock, last_time, last_id, high_id, notified=0, *, period=5000):
     # Push drives overlap protection even during warmup. No timer polling
     # between boundaries on a quiet tape. A late WS gets a bounded REST fallback.
     if clock < first:
         return False
     if high_id - last_id >= 200:
         return True
-    boundary = clock // 5000 * 5000
+    if period not in (5000, 10000):
+        raise ValueError("invalid observation period")
+    boundary = clock // period * period
     if boundary < first + 60000 or last_time >= boundary:
         return False
     return clock - boundary >= (150 if notified >= boundary else 850)
@@ -403,7 +419,10 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 t = now()
                 with lock:
                     base = last_id if last_id is not None else (first_id or 1) - 1
-                    due = need_page(first, t, last_time, base, high_id, notified)
+                    due = need_page(
+                        first, t, last_time, base, high_id, notified,
+                        period=10000 if flat_cadence(consumer, t) else 5000,
+                    )
                     if due:
                         due = budget.admit(
                             t, high_id - base,
@@ -491,6 +510,16 @@ def run(n, initial=None, *, consumer=None, stop=None):
                 for tick in range(m + 60000, m + 120000, 5000):
                     if not wait_for_tick(tick, jobs, done):
                         return
+                    with lock:
+                        skip_flat = skip_flat_clock(
+                            consumer, tick, now(), joined=joined,
+                            minute_bad=minute.bad, tape_bad=prices.bad,
+                        )
+                    if skip_flat:
+                        # The next 10s decision still derives all 5s subwindows
+                        # from contiguous raw prints. No order or stale decision.
+                        print("FLAT_SKIP_5S", tick, flush=True)
+                        continue
                     ready = False
                     while now() < tick + 4200:
                         for job in jobs:

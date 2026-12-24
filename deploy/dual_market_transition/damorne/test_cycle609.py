@@ -106,6 +106,35 @@ class TestCycle(TestCase):
             w.refresh_flat(-1)
         self.assertIsNone(w.idle)
 
+    def test_flat_cadence_lease_requires_verified_idle_scope(self):
+        w = self.worker
+        self.f.slot = Mock()
+        self.f.slot.ledger.pending_client_id.return_value = None
+        self.a.binding.stable.return_value = True
+        self.assertEqual(w.flat_cadence_until(), 62000)
+        for attr, value in (("failed", True), ("exit_only", True), ("long_order", object())):
+            with self.subTest(attr=attr):
+                old = getattr(w, attr)
+                setattr(w, attr, value)
+                self.assertEqual(w.flat_cadence_until(), 0)
+                setattr(w, attr, old)
+        w.clock = lambda: 62000
+        self.assertEqual(w.flat_cadence_until(), 0)
+        w.clock = lambda: 3000
+        self.f.slot.ledger.pending_client_id.return_value = "pending"
+        self.assertEqual(w.flat_cadence_until(), 0)
+        self.f.slot.ledger.pending_client_id.return_value = None
+        w.db.execute("INSERT INTO decisions VALUES(2500,'started')")
+        self.assertEqual(w.flat_cadence_until(), 0)
+        w.db.execute("UPDATE decisions SET status='complete'")
+        self.a.binding.stable.return_value = False
+        self.assertEqual(w.flat_cadence_until(), 0)
+        self.a.binding.stable.return_value = True
+        w.idle = (2000, dict(seed(), positions={KEY: {"SHORT": {"size": 1}}}), self.cash)
+        self.assertEqual(w.flat_cadence_until(), 0)
+        w.idle = (2000, seed(), dict(self.cash, working=True))
+        self.assertEqual(w.flat_cadence_until(), 0)
+
     def test_flat_read_cooldown_is_not_an_interrupted_decision(self):
         from .cycle609 import FlatReadCooldown
         from freqtrade.request_guard_core import SharedCooldown

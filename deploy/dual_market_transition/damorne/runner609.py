@@ -26,6 +26,11 @@ def serve(worker, stop, feed=run, *, parent=None):
             if stop.is_set():
                 return
 
+    def renew_flat_cadence():
+        until = worker.flat_cadence_until()
+        publish.flat_until_ms = until if type(until) is int else 0
+
+    publish.flat_until_ms = 0
     def produce():
         try:
             feed(None, consumer=publish, stop=stop)
@@ -43,7 +48,9 @@ def serve(worker, stop, feed=run, *, parent=None):
             times = [t for t in deadlines(worker.future, worker.spot) if t is not None]
             now = millis()
             if times and min(times) <= now:
+                publish.flat_until_ms = 0
                 worker.recover()
+                renew_flat_cadence()
                 continue
             wait = min(0.25, (min(times) - now) / 1000) if times else 0.25
             try:
@@ -51,14 +58,19 @@ def serve(worker, stop, feed=run, *, parent=None):
             except Empty:
                 if not stop.is_set() and not any(t is not None for t in times):
                     try:
+                        previous_idle = worker.idle
                         worker.refresh_flat(baseline)
+                        if worker.idle is not previous_idle:
+                            renew_flat_cadence()
                     except FlatReadCooldown as exc:
                         failures.append(exc)
                         stop.set()
                 continue
             try:
                 if not stop.is_set():
+                    publish.flat_until_ms = 0
                     worker(stream, tick, mark)
+                    renew_flat_cadence()
                     print("RECONCILED_CLOCK", tick, millis() - tick, flush=True)
             except ExpiredInput as exc:
                 # Only the pre-decision age gate raises this. Never retry an

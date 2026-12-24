@@ -21,6 +21,25 @@ class TestRunner(TestCase):
         self.assertEqual([c.args[1] for c in w.call_args_list], [10, 20, 30])
         w.shutdown.assert_called_once()
 
+    @patch(__package__ + ".runner609.deadlines", return_value=(None, None))
+    def test_flat_lease_revoked_before_decision(self, _):
+        observed = []
+        w = Mock()
+        w.flat_cadence_until.side_effect = [60000, 0, 100000]
+
+        def feed(n, consumer, stop):
+            observed.append(consumer.flat_until_ms)
+            consumer(None, 10000, 41)
+            observed.append(consumer.flat_until_ms)
+            consumer(None, 20000, 41)
+            observed.append(consumer.flat_until_ms)
+            consumer(None, 30000, 41)
+            observed.append(consumer.flat_until_ms)
+
+        serve(w, Event(), feed)
+        self.assertEqual(observed, [0, 60000, 0, 100000])
+        self.assertEqual(w.call_count, 3)
+
     @patch(
         __package__ + ".runner609.deadlines", side_effect=[(1, None), (None, None), (None, None)]
     )
