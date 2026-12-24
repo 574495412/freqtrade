@@ -924,6 +924,7 @@ class Prints:
         if self.bad or not minute.ready(decision, deadline):
             return False
         bar, i, last = minute.bars["SOXL"]
+        first = i
         if not bar[8] or last - i + 1 != bar[8]:
             return False
         prices = []
@@ -955,7 +956,9 @@ class Prints:
                 # An already observed print outside the finalized ID range but
                 # inside the closed minute is contradictory, not a quiet tape.
                 return not any(
-                    key > last and row["time"] < minute.end and observed <= deadline
+                    (key < first or key > last)
+                    and minute.start <= row["time"] < minute.end
+                    and observed <= deadline
                     for key, (row, observed) in self.data.items()
                 )
             prev = t

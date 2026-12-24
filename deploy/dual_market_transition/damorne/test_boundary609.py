@@ -50,7 +50,7 @@ class BoundaryTest(TestCase):
         self.assertTrue(tape.ready(m, END, END + 4200))
 
     def test_late_missing_conflicting_and_bad_minute_fail_closed(self):
-        for mode in ("late", "missing", "volume", "bad_mark", "extra", "wrong_count", "stale", "conflict"):
+        for mode in ("late", "missing", "volume", "bad_mark", "extra", "extra_before", "wrong_count", "stale", "conflict"):
             with self.subTest(mode=mode):
                 m, tape, rows = closed_minute(), Prints(), raw()
                 seen = END + 400
@@ -64,6 +64,8 @@ class BoundaryTest(TestCase):
                     del m.marks[59]
                 elif mode == "extra":
                     rows.append(dict(rows[-1], id=IDS[-1]+1, time=END-1))
+                elif mode == "extra_before":
+                    rows.insert(0, dict(rows[0], id=IDS[0]-1, time=END-8000))
                 elif mode == "wrong_count":
                     bar, first, last = m.bars["SOXL"]
                     m.bars["SOXL"] = (bar[:8] + (8,) + bar[9:], first, last)
