@@ -924,7 +924,7 @@ class Prints:
         if self.bad or not minute.ready(decision, deadline):
             return False
         bar, i, last = minute.bars["SOXL"]
-        if not bar[8]:
+        if not bar[8] or last - i + 1 != bar[8]:
             return False
         prices = []
         vol = D(0)
@@ -942,6 +942,22 @@ class Prints:
                 vol += qty
             if t >= decision:
                 return (prices[0], max(prices), min(prices), prices[-1], vol) == bar[1:6]
+            if i == last and decision == minute.end:
+                # An exchange-finalized SOXL minute is an independent end-of-range
+                # witness: its exact first/last IDs, count, OHLCV and all 60 mark
+                # seconds prove the closed interval without requiring a *new*
+                # trade at/after the boundary. Do not use this proof inside the
+                # next minute; it says nothing about trades after its close.
+                if (prices[0], max(prices), min(prices), prices[-1], vol) != bar[1:6]:
+                    return False
+                if decision - t > 10000:
+                    return False  # Same freshness requirement as frames().
+                # An already observed print outside the finalized ID range but
+                # inside the closed minute is contradictory, not a quiet tape.
+                return not any(
+                    key > last and row["time"] < minute.end and observed <= deadline
+                    for key, (row, observed) in self.data.items()
+                )
             prev = t
             i += 1
         return False

@@ -90,6 +90,17 @@ def need_page(first, clock, last_time, last_id, high_id, notified=0):
     return clock - boundary >= (150 if notified >= boundary else 850)
 
 
+def boundary_urgent(first, clock, last_time, last_id, high_id, notified):
+    """Spend existing burst credit only on a confirmed outstanding boundary."""
+    boundary = clock // 5000 * 5000
+    return (
+        boundary >= first + 60000
+        and last_time < boundary <= notified
+        and high_id > last_id
+        and clock - boundary < 4200
+    )
+
+
 class PageBudget:
     """Share the previous 50 reads/min across bursts without raising the cap."""
 
@@ -99,14 +110,14 @@ class PageBudget:
         self.starts = deque()
         self.credit = 3_600
 
-    def admit(self, at, backlog):
+    def admit(self, at, backlog, *, boundary=False):
         while self.starts and self.starts[0] <= at - 60_000:
             self.starts.popleft()
         if len(self.starts) >= 50:
             return False
         if self.starts:
             elapsed = at - self.starts[-1]
-            if elapsed < (500 if backlog >= 450 else 1200):
+            if elapsed < (500 if backlog >= 450 or boundary else 1200):
                 return False
             credit = min(3_600, self.credit + elapsed)
             if credit < 1200:
@@ -394,7 +405,10 @@ def run(n, initial=None, *, consumer=None, stop=None):
                     base = last_id if last_id is not None else (first_id or 1) - 1
                     due = need_page(first, t, last_time, base, high_id, notified)
                     if due:
-                        due = budget.admit(t, high_id - base)
+                        due = budget.admit(
+                            t, high_id - base,
+                            boundary=boundary_urgent(first, t, last_time, base, high_id, notified),
+                        )
                 if not due:
                     done.wait(0.04)
                     continue
@@ -490,6 +504,11 @@ def run(n, initial=None, *, consumer=None, stop=None):
                                 and prices.ready(minute, tick, received)
                             ):
                                 ready = True
+                                if tick == minute.end and not any(
+                                    r["time"] >= tick and at < received
+                                    for r, at in prices.data.values()
+                                ):
+                                    print("CLOSED_BAR_WATERMARK", tick, received - tick, flush=True)
                                 rows = minute.rows()
                                 prints = [
                                     dict(r, received=at)
