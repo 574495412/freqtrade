@@ -2,6 +2,7 @@
 
 from decimal import Decimal as D
 import json
+import pandas as pd
 from .stream609 import KEY
 from .executor import SYMBOL, FUTURES_CAP
 from .margin import amount
@@ -78,6 +79,7 @@ def native_state(executor, risk, orders, mark, free, funding, previous_id):
     ):
         raise ValueError("journal mismatch")
     positions = {}
+    entry_times = {}
     used = D(0)
     if risk:
         (item,) = risk
@@ -92,9 +94,23 @@ def native_state(executor, risk, orders, mark, free, funding, previous_id):
             price = amount(item["entryPrice"])
             if not price or not used:
                 raise ValueError("invalid position")
-            positions["LONG" if size > 0 else "SHORT"] = dict(
-                size=float(abs(size)), entry_price=float(price)
+            side = "LONG" if size > 0 else "SHORT"
+            positions[side] = dict(size=float(abs(size)), entry_price=float(price))
+            # The opening fill of the current continuous position is the native
+            # campaign clock. Partial fills and later adds/reductions do not
+            # reset it. Reconstruct from the full journal (not callbacks after
+            # previous_id), including after process restart.
+            opened = next(
+                (
+                    at
+                    for _, at, f in reversed(callbacks)
+                    if f["action"] == "open" and f["position_side"] == side
+                ),
+                None,
             )
+            if opened is None:
+                raise ValueError("missing opening receipt")
+            entry_times[side] = pd.Timestamp(opened, unit="ms")
             net += D(item["unRealizedProfit"])
     elif size:
         raise ValueError("missing position")
@@ -153,6 +169,7 @@ def native_state(executor, risk, orders, mark, free, funding, previous_id):
         raise ValueError("missing mark")
     state = dict(
         positions={KEY: positions},
+        position_entry_times={KEY: entry_times},
         pending_orders={KEY: pending},
         pending_reductions={KEY: reductions},
         equity=float(equity),
